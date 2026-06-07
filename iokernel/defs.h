@@ -144,9 +144,13 @@ struct thread {
 	/* legacy directpath queues */
 	struct hwq		directpath_hwq;
 	struct hwq		storage_hwq;
+	uint32_t		storage_hwq_count;
+	struct hwq		storage_hwqs[CONTROL_STORAGE_MAX_DEVS];
 
-	uint32_t        last_storage_cons_idx;   // 记录上一次处理过的 Consumer Index (Shadow Tail)
-	bool            storage_was_busy;        // 记录上一轮检查时队列是否繁忙
+	uint32_t        last_storage_cons_idx;   // 记录 disk 0 上一次处理过的 Consumer Index (Shadow Tail)
+	bool            storage_was_busy;        // 记录 disk 0 上一轮检查时队列是否繁忙
+	uint32_t        last_storage_cons_idxs[CONTROL_STORAGE_MAX_DEVS];
+	bool            storage_was_busy_devs[CONTROL_STORAGE_MAX_DEVS];
 };
 
 BUILD_ASSERT(offsetof(struct thread, rxq.send_tail) <= CACHE_LINE_SIZE);

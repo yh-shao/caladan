@@ -24,6 +24,7 @@
 #include <runtime/rcu.h>
 #include <runtime/preempt.h>
 #include <runtime/async.h>
+#include <runtime/storage.h>
 
 /*
  * constant limits
@@ -257,11 +258,14 @@ struct storage_q {
 
 	unsigned int outstanding_reqs;
 	void *spdk_qp_handle;
+	uint32_t shadow_tail_value;
 
 	struct hardware_q hq;
 
 	unsigned long pad[1];
 };
+
+extern unsigned int storage_attached_dev_count;
 
 #else
 
@@ -366,7 +370,7 @@ struct kthread {
 
 #ifdef DIRECT_STORAGE
 	/* 9th cache-line, storage nvme queues */
-	struct storage_q	storage_q;
+	struct storage_q	storage_q[STORAGE_MAX_DEVS];
 #endif
 
 	/* 10th cache-line, statistics counters */
@@ -457,13 +461,24 @@ static __always_inline __nofp bool preempt_park_needed(struct kthread *k)
 #ifdef DIRECT_STORAGE
 static inline bool storage_available_completions(struct kthread *k)
 {
-	return cfg_storage_enabled && hardware_q_pending(&k->storage_q.hq);
+	if (!cfg_storage_enabled)
+		return false;
+
+	for (unsigned int i = 0; i < storage_attached_dev_count; i++)
+		if (hardware_q_pending(&k->storage_q[i].hq))
+			return true;
+	return false;
 }
 
 static inline bool storage_pending_completions(struct kthread *k)
 {
-	return cfg_storage_enabled && k->storage_q.outstanding_reqs > 0 &&
-	       storage_device_latency_us <= 10;
+	if (!cfg_storage_enabled || storage_device_latency_us > 10)
+		return false;
+
+	for (unsigned int i = 0; i < storage_attached_dev_count; i++)
+		if (k->storage_q[i].outstanding_reqs > 0)
+			return true;
+	return false;
 }
 
 #else

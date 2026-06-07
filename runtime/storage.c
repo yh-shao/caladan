@@ -27,9 +27,24 @@ uint64_t num_blocks;
 
 unsigned long storage_device_latency_us = 100;
 bool cfg_storage_enabled;
+extern char cfg_storage_pci_addrs[STORAGE_PCI_ADDRS_MAX];
 
-static struct spdk_nvme_ctrlr *controller;
-static struct spdk_nvme_ns *spdk_namespace;
+struct storage_dev {
+	struct spdk_nvme_ctrlr *controller;
+	struct spdk_nvme_ns *ns;
+	char traddr[32];
+	uint32_t block_size;
+	uint64_t num_blocks;
+	unsigned long latency_us;
+	bool attached;
+};
+
+static struct storage_dev storage_devs[STORAGE_MAX_DEVS];
+static char requested_pci_addrs[STORAGE_MAX_DEVS][32];
+static unsigned int requested_dev_count;
+static bool storage_attach_all;
+static unsigned int auto_probe_accept_count;
+unsigned int storage_attached_dev_count;
 
 /* 4KB storage request buffers */
 #define REQUEST_BUF_POOL_SZ (PGSIZE_2MB * 20)
@@ -64,6 +79,108 @@ struct nvme_device {
 		.latency_us = 10,
 	},
 };
+
+static int storage_parse_pci_addrs(void)
+{
+	char tmp[STORAGE_PCI_ADDRS_MAX];
+	char *tok;
+	char *saveptr = NULL;
+
+	if (requested_dev_count != 0 || storage_attach_all)
+		return 0;
+	if (cfg_storage_pci_addrs[0] == '\0') {
+		storage_attach_all = true;
+		return 0;
+	}
+
+	strncpy(tmp, cfg_storage_pci_addrs, sizeof(tmp));
+	tmp[sizeof(tmp) - 1] = '\0';
+
+	for (tok = strtok_r(tmp, ", \t\n", &saveptr); tok != NULL;
+	     tok = strtok_r(NULL, ", \t\n", &saveptr)) {
+		if (requested_dev_count == STORAGE_MAX_DEVS) {
+			log_err("storage: too many PCI devices requested (max %u)",
+				STORAGE_MAX_DEVS);
+			return -EINVAL;
+		}
+		if (strlen(tok) >= sizeof(requested_pci_addrs[0])) {
+			log_err("storage: PCI address too long: %s", tok);
+			return -EINVAL;
+		}
+		for (unsigned int i = 0; i < requested_dev_count; i++) {
+			if (!strcasecmp(requested_pci_addrs[i], tok)) {
+				log_err("storage: duplicate PCI address %s", tok);
+				return -EINVAL;
+			}
+		}
+		strncpy(requested_pci_addrs[requested_dev_count], tok,
+			sizeof(requested_pci_addrs[0]));
+		requested_pci_addrs[requested_dev_count]
+				   [sizeof(requested_pci_addrs[0]) - 1] = '\0';
+		requested_dev_count++;
+	}
+
+	if (requested_dev_count == 0)
+		return -EINVAL;
+	return 0;
+}
+
+static int storage_requested_index(const char *traddr)
+{
+	for (unsigned int i = 0; i < requested_dev_count; i++)
+		if (!strcasecmp(requested_pci_addrs[i], traddr))
+			return (int)i;
+	return -1;
+}
+
+static inline bool storage_dev_valid(unsigned int dev_id)
+{
+	return dev_id < storage_attached_dev_count &&
+	       storage_devs[dev_id].attached &&
+	       storage_devs[dev_id].ns != NULL;
+}
+
+static inline struct spdk_nvme_ns *storage_ns(unsigned int dev_id)
+{
+	return storage_devs[dev_id].ns;
+}
+
+static inline struct storage_q *storage_q_for_dev(struct kthread *k,
+						  unsigned int dev_id)
+{
+	return &k->storage_q[dev_id];
+}
+
+uint32_t storage_dev_block_size(unsigned int dev_id)
+{
+	if (!storage_dev_valid(dev_id))
+		return 0;
+	return storage_devs[dev_id].block_size;
+}
+
+static inline uint64_t storage_dev_block_count(unsigned int dev_id)
+{
+	return storage_devs[dev_id].num_blocks;
+}
+
+unsigned int storage_dev_count(void)
+{
+	return storage_attached_dev_count;
+}
+
+uint64_t storage_dev_num_blocks(unsigned int dev_id)
+{
+	if (!storage_dev_valid(dev_id))
+		return 0;
+	return storage_dev_block_count(dev_id);
+}
+
+const char *storage_dev_pci_addr(unsigned int dev_id)
+{
+	if (!storage_dev_valid(dev_id))
+		return NULL;
+	return storage_devs[dev_id].traddr;
+}
 
 static size_t user_dma_cache_slot(uintptr_t page_base)
 {
@@ -249,25 +366,28 @@ static void storage_async_complete(void *arg, const struct spdk_nvme_cpl *comple
 	req->cb(req, req->cb_arg, status);   // 调用 callback
 }
 
-static int storage_async_submit(struct storage_async_req *req, bool write)
+static int storage_async_submit_dev(unsigned int dev_id, struct storage_async_req *req, bool write)
 {
 	struct kthread *k;
 	struct storage_q *q;
 	int rc;
+	uint32_t dev_block_size;
 
 	if (!cfg_storage_enabled) return -ENODEV;
+	if (unlikely(!storage_dev_valid(dev_id))) return -ENODEV;
 	if (unlikely(req == NULL || req->buf == NULL || req->cb == NULL)) return -EINVAL;
-	if (unlikely(req->lba_count == 0 || block_size == 0)) return -EINVAL;
-	if (unlikely(((uintptr_t)req->buf & (block_size - 1)) != 0)) return -EINVAL;
+	dev_block_size = storage_dev_block_size(dev_id);
+	if (unlikely(req->lba_count == 0 || dev_block_size == 0)) return -EINVAL;
+	if (unlikely(((uintptr_t)req->buf & (dev_block_size - 1)) != 0)) return -EINVAL;
 
 	k = getk();
-	q = &k->storage_q;
+	q = storage_q_for_dev(k, dev_id);
 
 	spin_lock(&q->lock);
 	if (write)
-		rc = spdk_nvme_ns_cmd_write(spdk_namespace, q->spdk_qp_handle, req->buf, req->lba, req->lba_count, storage_async_complete, req, 0);
+		rc = spdk_nvme_ns_cmd_write(storage_ns(dev_id), q->spdk_qp_handle, req->buf, req->lba, req->lba_count, storage_async_complete, req, 0);
 	else
-		rc = spdk_nvme_ns_cmd_read(spdk_namespace, q->spdk_qp_handle, req->buf, req->lba, req->lba_count, storage_async_complete, req, 0);
+		rc = spdk_nvme_ns_cmd_read(storage_ns(dev_id), q->spdk_qp_handle, req->buf, req->lba, req->lba_count, storage_async_complete, req, 0);
 
 	if (unlikely(rc != 0))
 	{
@@ -281,15 +401,18 @@ static int storage_async_submit(struct storage_async_req *req, bool write)
 	return 0;
 }
 
-int storage_async_read(struct storage_async_req *req)  { return storage_async_submit(req, false); }
-int storage_async_write(struct storage_async_req *req) { return storage_async_submit(req, true);  }
+int storage_async_read_dev(unsigned int dev_id, struct storage_async_req *req)  { return storage_async_submit_dev(dev_id, req, false); }
+int storage_async_write_dev(unsigned int dev_id, struct storage_async_req *req) { return storage_async_submit_dev(dev_id, req, true);  }
+int storage_async_read(struct storage_async_req *req)  { return storage_async_read_dev(0, req); }
+int storage_async_write(struct storage_async_req *req) { return storage_async_write_dev(0, req);  }
 
-int storage_async_poll(uint32_t max_completions)
+int storage_async_poll_dev(unsigned int dev_id, uint32_t max_completions)
 {
 	if (!cfg_storage_enabled) return -ENODEV;
+	if (unlikely(!storage_dev_valid(dev_id))) return -ENODEV;
 
 	struct kthread *k = getk();
-	struct storage_q *q = &k->storage_q;
+	struct storage_q *q = storage_q_for_dev(k, dev_id);
 
 	spin_lock(&q->lock);
 	int ret = spdk_nvme_qpair_process_completions(q->spdk_qp_handle, max_completions);
@@ -299,21 +422,33 @@ int storage_async_poll(uint32_t max_completions)
 	return ret;
 }
 
+int storage_async_poll(uint32_t max_completions)
+{
+	return storage_async_poll_dev(0, max_completions);
+}
+
 static bool probe_cb(void *cb_ctx, const struct spdk_nvme_transport_id *trid, struct spdk_nvme_ctrlr_opts *opts)
 {
-    log_info("Probing device: %s ... ", trid->traddr);
+	log_info("Probing device: %s ... ", trid->traddr);
 
-    const char *target_addr = "0000:5b:00.0";           // 只绑定这个盘（因为目前我只用到一个盘）
-    if (strcasecmp(trid->traddr, target_addr) == 0)
-    {
-        log_info("Matched target address %s. Attaching...\n", target_addr);
-        return true;
-    }
-    else
-    {
-        log_info("Skipping non-target address %s.\n", trid->traddr);
-        return false;   // 不匹配则跳过
-    }
+	if (storage_attach_all) {
+		if (auto_probe_accept_count == STORAGE_MAX_DEVS) {
+			log_warn("storage: skipping %s, max NVMe device count is %u",
+				 trid->traddr, STORAGE_MAX_DEVS);
+			return false;
+		}
+		auto_probe_accept_count++;
+		log_info("Auto-attaching storage address %s.\n", trid->traddr);
+		return true;
+	}
+
+	if (storage_requested_index(trid->traddr) >= 0) {
+		log_info("Matched requested storage address %s. Attaching...\n", trid->traddr);
+		return true;
+	}
+
+	log_info("Skipping non-target address %s.\n", trid->traddr);
+	return false;
 }
 
 /**
@@ -325,7 +460,10 @@ static void attach_cb(void *cb_ctx, const struct spdk_nvme_transport_id *trid,
 		      const struct spdk_nvme_ctrlr_opts *opts)
 {
 	int i, num_ns;
+	int dev_id;
+	int nsid;
 	const struct spdk_nvme_ctrlr_data *ctrlr_data;
+	struct storage_dev *dev;
 
 	num_ns = spdk_nvme_ctrlr_get_num_ns(ctrlr);
 	// if (num_ns > 1) {                             // 有多个 namespace 又咋了，使用 1 个不就好了，干嘛要 exit 呢
@@ -336,24 +474,52 @@ static void attach_cb(void *cb_ctx, const struct spdk_nvme_transport_id *trid,
 		perror("no storage device");
 		exit(1);
 	}
-	controller = ctrlr;
+	if (storage_attach_all)
+		dev_id = storage_attached_dev_count;
+	else
+		dev_id = storage_requested_index(trid->traddr);
+	if (dev_id < 0 || dev_id >= (int)STORAGE_MAX_DEVS) {
+		log_warn("storage: ignoring unexpected attached controller %s",
+			 trid->traddr);
+		return;
+	}
+	dev = &storage_devs[dev_id];
+	if (dev->attached) {
+		log_err("storage: duplicate attach for %s", trid->traddr);
+		exit(1);
+	}
+
+	dev->controller = ctrlr;
 	ctrlr_data = spdk_nvme_ctrlr_get_data(ctrlr);
 	// spdk_namespace = spdk_nvme_ctrlr_get_ns(ctrlr, 1);
-	int nsid = spdk_nvme_ctrlr_get_first_active_ns(ctrlr);  // 使用第一个 active 的 namespace
-	spdk_namespace = spdk_nvme_ctrlr_get_ns(ctrlr, nsid);   
-	if (spdk_namespace == NULL) {
+	nsid = spdk_nvme_ctrlr_get_first_active_ns(ctrlr);  // 使用第一个 active 的 namespace
+	dev->ns = spdk_nvme_ctrlr_get_ns(ctrlr, nsid);
+	if (dev->ns == NULL) {
         perror("Failed to get namespace structure");
         exit(1);
     }
-	block_size = spdk_nvme_ns_get_sector_size(spdk_namespace);
-	num_blocks = spdk_nvme_ns_get_num_sectors(spdk_namespace);
-	log_info("Attached to Namespace ID: %d on Controller: %s\n", nsid, trid->traddr);
+	dev->block_size = spdk_nvme_ns_get_sector_size(dev->ns);
+	dev->num_blocks = spdk_nvme_ns_get_num_sectors(dev->ns);
+	dev->latency_us = 100;
+	strncpy(dev->traddr, trid->traddr, sizeof(dev->traddr));
+	dev->traddr[sizeof(dev->traddr) - 1] = '\0';
+	dev->attached = true;
+	if ((unsigned int)dev_id + 1 > storage_attached_dev_count)
+		storage_attached_dev_count = (unsigned int)dev_id + 1;
+
+	if (dev_id == 0) {
+		block_size = dev->block_size;
+		num_blocks = dev->num_blocks;
+	}
+	log_info("Attached storage dev %d to Namespace ID: %d on Controller: %s\n", dev_id, nsid, trid->traddr);
 
 	for (i = 0; i < ARRAY_SIZE(known_devices); i++) {
 		if (!strncmp((char *)ctrlr_data->mn, known_devices[i].name,
 			           strlen(known_devices[i].name))) {
 			log_info("storage: recognized device %s", known_devices[i].name);
-			storage_device_latency_us = known_devices[i].latency_us;
+			dev->latency_us = known_devices[i].latency_us;
+			if (dev_id == 0)
+				storage_device_latency_us = known_devices[i].latency_us;
 			break;
 		}
 	}
@@ -366,19 +532,21 @@ static void attach_cb(void *cb_ctx, const struct spdk_nvme_transport_id *trid,
 // rmw（Read-Modify-Write）参数用于判断是否先进行一次读盘操作（如果需要的话）
 // src 为 NULL 则写入全 0
 // 将 [src, src+siz) 这段数据写到相对于 base_lba 偏移 oft 字节的位置
-static int __storage_write(const void* src, size_t siz, uint64_t base_lba, off_t oft, bool rmw)
+static int __storage_write_dev(unsigned int dev_id, const void* src, size_t siz, uint64_t base_lba, off_t oft, bool rmw)
 {
 	if (!cfg_storage_enabled) 
 	{
 		log_err("__storage_write(): storage not enabled!");
 		return -ENODEV;
 	}
+	if (unlikely(!storage_dev_valid(dev_id))) return -ENODEV;
 	if (unlikely(siz == 0)) return 0; // 快速返回，无需进行毫无意义的空操作
 
-	uint64_t target_lba       = base_lba + (oft / block_size);                     // 真正受影响的起始 LBA
-	off_t    inner_oft        = oft % block_size;                                  // 在 target_lba 内部的相对字节偏移
-	uint32_t target_lba_count = (inner_oft + siz + block_size - 1) / block_size;   // 覆盖 siz 大小的数据总共需要跨越多少个 block
-	size_t   req_size         = target_lba_count * block_size;                     // DMA Buffer 所需的实际大小
+	uint32_t dev_block_size = storage_dev_block_size(dev_id);
+	uint64_t target_lba       = base_lba + (oft / dev_block_size);                     // 真正受影响的起始 LBA
+	off_t    inner_oft        = oft % dev_block_size;                                  // 在 target_lba 内部的相对字节偏移
+	uint32_t target_lba_count = (inner_oft + siz + dev_block_size - 1) / dev_block_size;   // 覆盖 siz 大小的数据总共需要跨越多少个 block
+	size_t   req_size         = target_lba_count * dev_block_size;                     // DMA Buffer 所需的实际大小
 
 	bool use_thread_cache = req_size <= REQUEST_BUF_SZ;
 	bool admit_rmw_read = rmw && siz < req_size;
@@ -398,7 +566,7 @@ static int __storage_write(const void* src, size_t siz, uint64_t base_lba, off_t
 	}
 
 	struct kthread* k = getk();
-	struct storage_q* q = &k->storage_q;
+	struct storage_q* q = storage_q_for_dev(k, dev_id);
 
 	void *spdk_payload;
     if (likely(use_thread_cache)) 
@@ -417,7 +585,7 @@ static int __storage_write(const void* src, size_t siz, uint64_t base_lba, off_t
     if (rmw && siz < req_size)   // 如果是 RMW 且没有覆盖整个盘上区域（有未被新数据完全覆盖的盘上旧数据区域），先执行 Read
 	{
         spin_lock(&q->lock);
-        rc = spdk_nvme_ns_cmd_read(spdk_namespace, q->spdk_qp_handle, spdk_payload, target_lba, target_lba_count, seq_complete, thread_self(), 0);               
+        rc = spdk_nvme_ns_cmd_read(storage_ns(dev_id), q->spdk_qp_handle, spdk_payload, target_lba, target_lba_count, seq_complete, thread_self(), 0);
         if (unlikely(rc != 0)) 
 		{
 			log_err("__storage_write(): failed to issue read command for RMW with rc=%d", rc);
@@ -441,7 +609,7 @@ static int __storage_write(const void* src, size_t siz, uint64_t base_lba, off_t
         memset((char*)spdk_payload + inner_oft,  0,  siz);
 
     spin_lock(&q->lock);
-    rc = spdk_nvme_ns_cmd_write(spdk_namespace, q->spdk_qp_handle, spdk_payload, target_lba, target_lba_count, seq_complete, thread_self(), 0);
+    rc = spdk_nvme_ns_cmd_write(storage_ns(dev_id), q->spdk_qp_handle, spdk_payload, target_lba, target_lba_count, seq_complete, thread_self(), 0);
     if (unlikely(rc != 0)) 
 	{
 		log_err("__storage_write(): spdk_nvme_ns_cmd_write failed with rc=%d", rc);
@@ -470,15 +638,28 @@ done_np:
 
 int storage_write(const void* payload, uint64_t lba, uint32_t lba_count)                       // buffer 的长度至少为 lba_count*storage_block_size() Byte
 {
-	return __storage_write(payload, lba_count * block_size, lba, 0, false);
+	return storage_write_dev(0, payload, lba, lba_count);
+}
+int storage_write_dev(unsigned int dev_id, const void* payload, uint64_t lba, uint32_t lba_count)
+{
+	if (unlikely(!storage_dev_valid(dev_id))) return -ENODEV;
+	return __storage_write_dev(dev_id, payload, lba_count * storage_dev_block_size(dev_id), lba, 0, false);
 }
 int storage_write_obj(const void* obj, size_t siz, uint64_t lba_start, off_t oft)           // buffer 的长度至少为 siz  （会进行rmw，如果需要的话）
 {
-    return __storage_write(obj, siz, lba_start, oft, true);
+    return storage_write_obj_dev(0, obj, siz, lba_start, oft);
+}
+int storage_write_obj_dev(unsigned int dev_id, const void* obj, size_t siz, uint64_t lba_start, off_t oft)
+{
+    return __storage_write_dev(dev_id, obj, siz, lba_start, oft, true);
 }
 int storage_write_obj_no_rmw(const void* obj, size_t siz, uint64_t lba_start, off_t oft)     // buffer 的长度至少为 siz
 {
-    return __storage_write(obj, siz, lba_start, oft, false);
+    return storage_write_obj_no_rmw_dev(0, obj, siz, lba_start, oft);
+}
+int storage_write_obj_no_rmw_dev(unsigned int dev_id, const void* obj, size_t siz, uint64_t lba_start, off_t oft)
+{
+    return __storage_write_dev(dev_id, obj, siz, lba_start, oft, false);
 }
 
 /**
@@ -488,13 +669,14 @@ int storage_write_obj_no_rmw(const void* obj, size_t siz, uint64_t lba_start, of
 // copy_size 用来控制 memcpy 的长度
 // spdk buffer -> dest （一次 memcpy）
 // 将盘上相对于 base_lba 偏移 oft 字节开始的 siz 大小的数据，读取到 dest 中
-static int __storage_read(void* dest, size_t siz, uint64_t base_lba, off_t oft)
+static int __storage_read_dev(unsigned int dev_id, void* dest, size_t siz, uint64_t base_lba, off_t oft)
 {
 	if (!cfg_storage_enabled) 
 	{
 		log_err("__storage_read(): storage not enabled!");
 		return -ENODEV;    
 	}
+	if (unlikely(!storage_dev_valid(dev_id))) return -ENODEV;
 	if (unlikely(siz == 0)) return 0;
 	if (dest == NULL)
 	{
@@ -502,10 +684,11 @@ static int __storage_read(void* dest, size_t siz, uint64_t base_lba, off_t oft)
 		return -EINVAL;
 	}
 
-	uint64_t target_lba       = base_lba + (oft / block_size);
-    off_t    inner_oft        = oft % block_size; 
-    uint32_t target_lba_count = (inner_oft + siz + block_size - 1) / block_size;
-    size_t   req_size         = target_lba_count * block_size;
+	uint32_t dev_block_size = storage_dev_block_size(dev_id);
+	uint64_t target_lba       = base_lba + (oft / dev_block_size);
+    off_t    inner_oft        = oft % dev_block_size;
+    uint32_t target_lba_count = (inner_oft + siz + dev_block_size - 1) / dev_block_size;
+    size_t   req_size         = target_lba_count * dev_block_size;
 
     bool use_thread_cache = req_size <= REQUEST_BUF_SZ;
 
@@ -513,7 +696,7 @@ static int __storage_read(void* dest, size_t siz, uint64_t base_lba, off_t oft)
     if (unlikely(rc != 0)) return rc;
 
     struct kthread* k = getk();
-    struct storage_q* q = &k->storage_q;
+    struct storage_q* q = storage_q_for_dev(k, dev_id);
 
 	void *spdk_payload;
     if (likely(use_thread_cache)) 
@@ -530,7 +713,7 @@ static int __storage_read(void* dest, size_t siz, uint64_t base_lba, off_t oft)
     }
 
     spin_lock(&q->lock);
-    rc = spdk_nvme_ns_cmd_read(spdk_namespace, q->spdk_qp_handle, spdk_payload, target_lba, target_lba_count, seq_complete, thread_self(), 0);
+    rc = spdk_nvme_ns_cmd_read(storage_ns(dev_id), q->spdk_qp_handle, spdk_payload, target_lba, target_lba_count, seq_complete, thread_self(), 0);
 
     if (unlikely(rc != 0)) 
 	{
@@ -562,24 +745,35 @@ done_np:
 
 int storage_read(void* dest, uint64_t lba, uint32_t lba_count)               // buffer 的长度应至少为 lba_count*storage_block_size()
 {
-	return __storage_read(dest, lba_count * block_size, lba, 0);
+	return storage_read_dev(0, dest, lba, lba_count);
+}
+int storage_read_dev(unsigned int dev_id, void* dest, uint64_t lba, uint32_t lba_count)
+{
+	if (unlikely(!storage_dev_valid(dev_id))) return -ENODEV;
+	return __storage_read_dev(dev_id, dest, lba_count * storage_dev_block_size(dev_id), lba, 0);
 }
 int storage_read_obj(void* obj, size_t siz, uint64_t lba_start, off_t oft)   // buffer 的长度应至少为 siz
 {
-    return __storage_read(obj, siz, lba_start, oft);
+    return storage_read_obj_dev(0, obj, siz, lba_start, oft);
+}
+int storage_read_obj_dev(unsigned int dev_id, void* obj, size_t siz, uint64_t lba_start, off_t oft)
+{
+    return __storage_read_dev(dev_id, obj, siz, lba_start, oft);
 }
 
-int storage_read_aligned(void* dest, uint64_t lba, uint32_t lba_count)
+int storage_read_aligned_dev(unsigned int dev_id, void* dest, uint64_t lba, uint32_t lba_count)
 {
 	if (!cfg_storage_enabled) return -ENODEV;
+	if (unlikely(!storage_dev_valid(dev_id))) return -ENODEV;
 	if (unlikely(lba_count == 0)) return 0;
-	if (unlikely(dest == NULL || block_size == 0)) return -EINVAL;
-	if (unlikely(((uintptr_t)dest & (block_size - 1)) != 0)) return -EINVAL;
+	uint32_t dev_block_size = storage_dev_block_size(dev_id);
+	if (unlikely(dest == NULL || dev_block_size == 0)) return -EINVAL;
+	if (unlikely(((uintptr_t)dest & (dev_block_size - 1)) != 0)) return -EINVAL;
 
 	int rc;
 
-	size_t bytes = (size_t)lba_count * block_size;
-	if (unlikely(bytes / block_size != lba_count)) return -EINVAL;
+	size_t bytes = (size_t)lba_count * dev_block_size;
+	if (unlikely(bytes / dev_block_size != lba_count)) return -EINVAL;
 
 	if (unlikely(!user_dma_range_vtophys_ok(dest, bytes))) 
 	{
@@ -592,9 +786,9 @@ int storage_read_aligned(void* dest, uint64_t lba, uint32_t lba_count)
 
 	struct storage_completion completion = { .thread = thread_self(), .status = -EIO, };
 	struct kthread *k = getk();
-	struct storage_q *q = &k->storage_q;
+	struct storage_q *q = storage_q_for_dev(k, dev_id);
 	spin_lock(&q->lock);
-	rc = spdk_nvme_ns_cmd_read(spdk_namespace, q->spdk_qp_handle, dest, lba, lba_count, seq_status_complete, &completion, 0);
+	rc = spdk_nvme_ns_cmd_read(storage_ns(dev_id), q->spdk_qp_handle, dest, lba, lba_count, seq_status_complete, &completion, 0);
 	if (unlikely(rc != 0))
 	{
 		log_err("storage_read_aligned(): spdk_nvme_ns_cmd_read failed with rc=%d", rc);
@@ -609,17 +803,24 @@ int storage_read_aligned(void* dest, uint64_t lba, uint32_t lba_count)
 	return completion.status;
 }
 
-int storage_write_user_dma(const void *src, uint64_t lba, uint32_t lba_count)
+int storage_read_aligned(void* dest, uint64_t lba, uint32_t lba_count)
+{
+	return storage_read_aligned_dev(0, dest, lba, lba_count);
+}
+
+int storage_write_user_dma_dev(unsigned int dev_id, const void *src, uint64_t lba, uint32_t lba_count)
 {
 	if (!cfg_storage_enabled) return -ENODEV;
+	if (unlikely(!storage_dev_valid(dev_id))) return -ENODEV;
 	if (unlikely(lba_count == 0)) return 0;
-	if (unlikely(src == NULL || block_size == 0)) return -EINVAL;
-	if (unlikely(((uintptr_t)src & (block_size - 1)) != 0)) return -EINVAL;
+	uint32_t dev_block_size = storage_dev_block_size(dev_id);
+	if (unlikely(src == NULL || dev_block_size == 0)) return -EINVAL;
+	if (unlikely(((uintptr_t)src & (dev_block_size - 1)) != 0)) return -EINVAL;
 
 	int rc;
 
-	size_t bytes = (size_t)lba_count * block_size;
-	if (unlikely(bytes / block_size != lba_count)) return -EINVAL;
+	size_t bytes = (size_t)lba_count * dev_block_size;
+	if (unlikely(bytes / dev_block_size != lba_count)) return -EINVAL;
 
 	if (unlikely(!user_dma_range_vtophys_ok((void *)src, bytes))) 
 	{
@@ -632,9 +833,9 @@ int storage_write_user_dma(const void *src, uint64_t lba, uint32_t lba_count)
 
 	struct storage_completion completion = { .thread = thread_self(), .status = -EIO, };
 	struct kthread *k = getk();
-	struct storage_q *q = &k->storage_q;
+	struct storage_q *q = storage_q_for_dev(k, dev_id);
 	spin_lock(&q->lock);
-	rc = spdk_nvme_ns_cmd_write(spdk_namespace, q->spdk_qp_handle, (void *)src, lba, lba_count, seq_status_complete, &completion, 0);
+	rc = spdk_nvme_ns_cmd_write(storage_ns(dev_id), q->spdk_qp_handle, (void *)src, lba, lba_count, seq_status_complete, &completion, 0);
 	if (unlikely(rc != 0))
 	{
 		log_err("storage_write_user_dma(): spdk_nvme_ns_cmd_write failed with rc=%d", rc);
@@ -647,6 +848,11 @@ int storage_write_user_dma(const void *src, uint64_t lba, uint32_t lba_count)
 	q->outstanding_reqs++;
 	thread_park_and_unlock_np(&q->lock);
 	return completion.status;
+}
+
+int storage_write_user_dma(const void *src, uint64_t lba, uint32_t lba_count)
+{
+	return storage_write_user_dma_dev(0, src, lba, lba_count);
 }
 
 struct storage_batch_completion {
@@ -667,7 +873,7 @@ static void batch_status_complete(void *arg, const struct spdk_nvme_cpl *complet
 		else thread_ready(ctx->thread);
 	}
 }
-int storage_read_aligned_batch(struct storage_batch_read *reqs, unsigned int nr)
+int storage_read_aligned_batch_dev(unsigned int dev_id, struct storage_batch_read *reqs, unsigned int nr)
 {
 	struct storage_batch_completion completion = {};
 	struct kthread *k;
@@ -678,19 +884,21 @@ int storage_read_aligned_batch(struct storage_batch_read *reqs, unsigned int nr)
 	int rc;
 
 	if (!cfg_storage_enabled) return -ENODEV;
+	if (unlikely(!storage_dev_valid(dev_id))) return -ENODEV;
 	if (unlikely(nr == 0)) return 0;
 	if (unlikely(reqs == NULL)) return -EINVAL;
+	uint32_t dev_block_size = storage_dev_block_size(dev_id);
 
 	for (unsigned int i = 0; i < nr; i++) 
 	{
 		size_t bytes;
 
 		if (unlikely(reqs[i].lba_count == 0)) return -EINVAL;
-		if (unlikely(reqs[i].dest == NULL || block_size == 0)) return -EINVAL;
-		if (unlikely(((uintptr_t)reqs[i].dest & (block_size - 1)) != 0)) return -EINVAL;
+		if (unlikely(reqs[i].dest == NULL || dev_block_size == 0)) return -EINVAL;
+		if (unlikely(((uintptr_t)reqs[i].dest & (dev_block_size - 1)) != 0)) return -EINVAL;
 
-		bytes = (size_t)reqs[i].lba_count * block_size;
-		if (unlikely(bytes / block_size != reqs[i].lba_count)) return -EINVAL;
+		bytes = (size_t)reqs[i].lba_count * dev_block_size;
+		if (unlikely(bytes / dev_block_size != reqs[i].lba_count)) return -EINVAL;
 		if (unlikely(!user_dma_range_vtophys_ok(reqs[i].dest, bytes))) 
 		{
 			rc = storage_register_user_dma(reqs[i].dest, bytes);
@@ -707,12 +915,12 @@ int storage_read_aligned_batch(struct storage_batch_read *reqs, unsigned int nr)
 	completion.status = 0;
 
 	k = getk();
-	q = &k->storage_q;
+	q = storage_q_for_dev(k, dev_id);
 
 	spin_lock(&q->lock);
 	for (unsigned int i = 0; i < nr; i++) 
 	{
-		rc = spdk_nvme_ns_cmd_read(spdk_namespace, q->spdk_qp_handle, reqs[i].dest, reqs[i].lba, reqs[i].lba_count, batch_status_complete, &completion, 0);
+		rc = spdk_nvme_ns_cmd_read(storage_ns(dev_id), q->spdk_qp_handle, reqs[i].dest, reqs[i].lba, reqs[i].lba_count, batch_status_complete, &completion, 0);
 		if (unlikely(rc != 0)) 
 		{
 			if (i == 0) 
@@ -742,6 +950,11 @@ int storage_read_aligned_batch(struct storage_batch_read *reqs, unsigned int nr)
 	return completion.status;
 }
 
+int storage_read_aligned_batch(struct storage_batch_read *reqs, unsigned int nr)
+{
+	return storage_read_aligned_batch_dev(0, reqs, nr);
+}
+
 static int storage_softirq_one(struct storage_q *q)
 {
 	int ret;
@@ -756,8 +969,6 @@ static int storage_softirq_one(struct storage_q *q)
 void storage_softirq(void *arg)
 {
 	struct kthread *k = arg;
-	struct storage_q *q = &k->storage_q;
-	int ret;
 
 	if (!cfg_storage_enabled)
 		return;
@@ -765,10 +976,20 @@ void storage_softirq(void *arg)
 	while (true) {
 		preempt_disable();
 		do {
-			spin_lock(&q->lock);
-			ret = storage_softirq_one(q);
-			spin_unlock(&q->lock);
-		} while (!preempt_needed() && ret > 0);
+			int total = 0;
+			for (unsigned int i = 0; i < storage_attached_dev_count; i++) {
+				struct storage_q *q = storage_q_for_dev(k, i);
+				int ret;
+
+				spin_lock(&q->lock);
+				ret = storage_softirq_one(q);
+				spin_unlock(&q->lock);
+				if (ret > 0)
+					total += ret;
+			}
+			if (total == 0)
+				break;
+		} while (!preempt_needed());
 		k->storage_busy = false;
 		thread_park_and_preempt_enable();
 	}
@@ -780,15 +1001,8 @@ void storage_softirq(void *arg)
 int storage_init_thread(void)
 {
 	struct kthread *k = myk();
-	struct hardware_queue_spec *hs = &iok.threads[kthread_idx(k)].storage_hwq;
-	struct storage_q *q = &k->storage_q;
+	struct thread_spec *ts = &iok.threads[kthread_idx(k)];
 	thread_t *th;
-
-	uint32_t max_xfer_size, entries, depth, *consumer_idx;
-	shmptr_t cq_shm;
-	struct spdk_nvme_cpl *cpl;
-	struct spdk_nvme_io_qpair_opts opts;
-	void *qp_handle;
 
 	if (!cfg_storage_enabled)
 		return 0;
@@ -799,61 +1013,80 @@ int storage_init_thread(void)
 	// log_info("[storage_init_thread] Created storage softirq thread %p for kthread %d", th, kthread_idx(k));
 
 	k->storage_softirq = th;
-	spdk_nvme_ctrlr_get_default_io_qpair_opts(controller, &opts, sizeof(opts));
-	max_xfer_size = spdk_nvme_ns_get_max_io_xfer_size(spdk_namespace);
-	entries = (4096 - 1) / max_xfer_size + 2;
-	depth = 64;
-	if (depth * entries > opts.io_queue_size) {
-		log_info("controller IO queue size %u less than required",
-			 opts.io_queue_size);
-		log_info(
-			"Consider using lower queue depth or small IO size because "
-			"IO requests may be queued at the NVMe driver.");
+	ts->storage_hwq_count = storage_attached_dev_count;
+	if (ts->storage_hwq_count > CONTROL_STORAGE_MAX_DEVS)
+		ts->storage_hwq_count = CONTROL_STORAGE_MAX_DEVS;
+	for (unsigned int dev_id = 0; dev_id < ts->storage_hwq_count; dev_id++) {
+		struct storage_dev *dev = &storage_devs[dev_id];
+		struct storage_q *q = storage_q_for_dev(k, dev_id);
+		struct hardware_queue_spec *dev_hs = &ts->storage_hwqs[dev_id];
+		uint32_t max_xfer_size, entries, depth, *consumer_idx;
+		shmptr_t cq_shm;
+		struct spdk_nvme_cpl *cpl;
+		struct spdk_nvme_io_qpair_opts opts;
+		void *qp_handle;
+			uint32_t *shadow_tail = dev_id == 0 ? &k->q_ptrs->storage_tail :
+				&k->q_ptrs->storage_tails[dev_id];
+
+		spdk_nvme_ctrlr_get_default_io_qpair_opts(dev->controller, &opts, sizeof(opts));
+		max_xfer_size = spdk_nvme_ns_get_max_io_xfer_size(dev->ns);
+		entries = (4096 - 1) / max_xfer_size + 2;
+		depth = 64;
+		if (depth * entries > opts.io_queue_size) {
+			log_info("controller IO queue size %u less than required",
+				 opts.io_queue_size);
+			log_info(
+				"Consider using lower queue depth or small IO size because "
+				"IO requests may be queued at the NVMe driver.");
+		}
+		entries += 1;
+		if (depth * entries > opts.io_queue_requests)
+			opts.io_queue_requests = depth * entries;
+
+		/* Allocate CQ of size io_queue_size * sizeof(struct spdk_nvme_cpl) */
+		opts.cq.buffer_size = opts.io_queue_size * sizeof(*cpl);
+		cpl = iok_shm_alloc(opts.cq.buffer_size, PGSIZE_4KB, &cq_shm);
+		if (!cpl) {
+			log_err("could not allocate storage CQ buf in shared mem");
+			return -ENOMEM;
+		}
+		opts.cq.vaddr = cpl;
+		qp_handle =
+			spdk_nvme_ctrlr_alloc_io_qpair(dev->controller, &opts, sizeof(opts));
+		if (qp_handle == NULL) {
+			log_err("ERROR: spdk_nvme_ctrlr_alloc_io_qpair() failed");
+			return -1;
+		}
+
+		nvme_setup_shenango(qp_handle, &consumer_idx, shadow_tail);
+
+		/* intialize struct storage_q */
+		spin_lock_init(&q->lock);
+		q->outstanding_reqs = 0;
+		q->spdk_qp_handle = qp_handle;
+		q->hq.descriptor_table = cpl;
+		q->hq.consumer_idx = consumer_idx;
+		q->hq.shadow_tail = shadow_tail;
+		q->hq.descriptor_log_size = __builtin_ctz(sizeof(*cpl));
+		BUILD_ASSERT(is_power_of_two(sizeof(*cpl)));
+		q->hq.nr_descriptors = opts.io_queue_size;
+		q->hq.parity_byte_offset = offsetof(struct spdk_nvme_cpl, status);
+		q->hq.parity_bit_mask = 0x1;
+
+		dev_hs->descriptor_table = cq_shm;
+		dev_hs->consumer_idx = ptr_to_shmptr(
+			&netcfg.tx_region, shadow_tail, sizeof(uint32_t));
+		dev_hs->descriptor_log_size = q->hq.descriptor_log_size;
+		dev_hs->nr_descriptors = q->hq.nr_descriptors;
+		dev_hs->parity_byte_offset = q->hq.parity_byte_offset;
+		dev_hs->parity_bit_mask = q->hq.parity_bit_mask;
+		dev_hs->hwq_type = HWQ_SPDK_NVME;
+
+		/* Keep the existing IOKernel ABI publishing disk 0 only. */
+		if (dev_id == 0) {
+			ts->storage_hwq = *dev_hs;
+		}
 	}
-	entries += 1;
-	if (depth * entries > opts.io_queue_requests)
-		opts.io_queue_requests = depth * entries;
-
-
-	/* Allocate CQ of size io_queue_size * sizeof(struct spdk_nvme_cpl) */
-	opts.cq.buffer_size = opts.io_queue_size * sizeof(*cpl);
-	cpl = iok_shm_alloc(opts.cq.buffer_size, PGSIZE_4KB, &cq_shm);
-	if (!cpl) {
-		log_err("could not allocate storage CQ buf in shared mem");
-		return -ENOMEM;
-	}
-	opts.cq.vaddr = cpl;
-	qp_handle =
-		spdk_nvme_ctrlr_alloc_io_qpair(controller, &opts, sizeof(opts));
-	if (qp_handle == NULL) {
-		log_err("ERROR: spdk_nvme_ctrlr_alloc_io_qpair() failed");
-		return -1;
-	}
-
-	nvme_setup_shenango(qp_handle, &consumer_idx,  &k->q_ptrs->storage_tail);
-
-	/* intialize struct storage_q */
-	spin_lock_init(&q->lock);
-	q->outstanding_reqs = 0;
-	q->spdk_qp_handle = qp_handle;
-	q->hq.descriptor_table = cpl;
-	q->hq.consumer_idx = consumer_idx;
-	q->hq.shadow_tail = &k->q_ptrs->storage_tail;
-	q->hq.descriptor_log_size = __builtin_ctz(sizeof(*cpl));
-	BUILD_ASSERT(is_power_of_two(sizeof(*cpl)));
-	q->hq.nr_descriptors = opts.io_queue_size;
-	q->hq.parity_byte_offset = offsetof(struct spdk_nvme_cpl, status);
-	q->hq.parity_bit_mask = 0x1;
-
-	/* inform iokernel of queue info */
-	hs->descriptor_table = cq_shm;
-	hs->consumer_idx = ptr_to_shmptr(
-		&netcfg.tx_region, &k->q_ptrs->storage_tail, sizeof(uint32_t));
-	hs->descriptor_log_size = q->hq.descriptor_log_size;
-	hs->nr_descriptors = q->hq.nr_descriptors;
-	hs->parity_byte_offset = q->hq.parity_byte_offset;
-	hs->parity_bit_mask = q->hq.parity_bit_mask;
-	hs->hwq_type = HWQ_SPDK_NVME;
 
 	tcache_init_perthread(storage_buf_tcache,
 			      perthread_ptr(storage_buf_pt));
@@ -873,6 +1106,13 @@ int storage_init(void)
 
 	if (!cfg_storage_enabled)
 		return 0;
+
+	rc = storage_parse_pci_addrs();
+	if (rc != 0) {
+		log_err("storage: failed to parse storage_pci_addrs='%s'",
+			cfg_storage_pci_addrs);
+		return 1;
+	}
 
 	spdk_env_opts_init(&opts);
 	opts.name = "shenango runtime";
@@ -898,9 +1138,30 @@ int storage_init(void)
 		return 1;
 	}
 
-	if (controller == NULL) {
-		log_err("no NVMe controllers found");
+	if (!storage_dev_valid(0)) {
+		log_err("no primary NVMe controller found");
 		return 1;
+	}
+	if (storage_attach_all) {
+		log_info("storage: auto-attached %u NVMe controller(s)",
+			 storage_attached_dev_count);
+		for (unsigned int i = 0; i < storage_attached_dev_count; i++) {
+			log_info("storage: dev %u pci=%s block_size=%u num_blocks=%lu",
+				 i, storage_devs[i].traddr, storage_devs[i].block_size,
+				 storage_devs[i].num_blocks);
+		}
+	} else {
+		for (unsigned int i = 0; i < requested_dev_count; i++) {
+			if (!storage_devs[i].attached) {
+				log_err("storage: requested NVMe controller %s not found",
+					requested_pci_addrs[i]);
+				return 1;
+			}
+			log_info("storage: dev %u pci=%s block_size=%u num_blocks=%lu",
+				 i, storage_devs[i].traddr, storage_devs[i].block_size,
+				 storage_devs[i].num_blocks);
+		}
+		storage_attached_dev_count = requested_dev_count;
 	}
 
 	buf = mem_map_anom(NULL, REQUEST_BUF_POOL_SZ, PGSIZE_2MB, 0);
@@ -925,13 +1186,14 @@ int storage_init(void)
 	return 0;
 }
 
-static bool __dma_block_transfer(void* buf, uint64_t lba, bool is_write)   // is_write: true 代表写盘(buf -> disk)，false 代表读盘(disk -> buf)
+static bool __dma_block_transfer_dev(unsigned int dev_id, void* buf, uint64_t lba, bool is_write)   // is_write: true 代表写盘(buf -> disk)，false 代表读盘(disk -> buf)
 {
     if (!cfg_storage_enabled) 
     {
         log_err("__dma_block_transfer(): storage is not enabled");
         return false;
     }
+    if (unlikely(!storage_dev_valid(dev_id))) return false;
     if (buf == NULL) 
     {
         log_err("__dma_block_transfer(): buf is NULL");
@@ -942,15 +1204,15 @@ static bool __dma_block_transfer(void* buf, uint64_t lba, bool is_write)   // is
     if (unlikely(quota_rc != 0)) return false;
 
     struct kthread   *k = getk();
-    struct storage_q *q = &k->storage_q;
+    struct storage_q *q = storage_q_for_dev(k, dev_id);
 
     spin_lock(&q->lock);
     
     int rc;
     if (is_write) 
-        rc = spdk_nvme_ns_cmd_write(spdk_namespace, q->spdk_qp_handle, buf, lba, 1, seq_complete, thread_self(), 0);
+        rc = spdk_nvme_ns_cmd_write(storage_ns(dev_id), q->spdk_qp_handle, buf, lba, 1, seq_complete, thread_self(), 0);
 	else 
-        rc = spdk_nvme_ns_cmd_read(spdk_namespace, q->spdk_qp_handle, buf, lba, 1, seq_complete, thread_self(), 0);
+        rc = spdk_nvme_ns_cmd_read(storage_ns(dev_id), q->spdk_qp_handle, buf, lba, 1, seq_complete, thread_self(), 0);
     
     if (unlikely(rc != 0)) 
     {
@@ -965,8 +1227,10 @@ static bool __dma_block_transfer(void* buf, uint64_t lba, bool is_write)   // is
     thread_park_and_unlock_np(&q->lock);
     return true;
 }
-bool DMA_read_block(void* buf, uint64_t lba)        { return __dma_block_transfer(buf, lba, false); }  // 读盘：将 Disk block 中的数据直接 DMA 到 SPDK buffer 
-bool DMA_write_block(const void* buf, uint64_t lba) { return __dma_block_transfer(buf, lba, true);  }  // 写盘：将 SPDK buffer 中的数据直接 DMA 到 Disk block 
+bool DMA_read_block_dev(unsigned int dev_id, void* buf, uint64_t lba)        { return __dma_block_transfer_dev(dev_id, buf, lba, false); }  // 读盘：将 Disk block 中的数据直接 DMA 到 SPDK buffer
+bool DMA_write_block_dev(unsigned int dev_id, const void* buf, uint64_t lba) { return __dma_block_transfer_dev(dev_id, (void *)buf, lba, true);  }  // 写盘：将 SPDK buffer 中的数据直接 DMA 到 Disk block
+bool DMA_read_block(void* buf, uint64_t lba)        { return DMA_read_block_dev(0, buf, lba); }
+bool DMA_write_block(const void* buf, uint64_t lba) { return DMA_write_block_dev(0, buf, lba); }
 
 struct syncio_ctx {
     volatile bool done;
@@ -985,18 +1249,20 @@ static void sync_read_cb(void* arg, const struct spdk_nvme_cpl* cpl)
     ctx->done = true;
 }
 
-int readObj_sync(void* dest, size_t siz, uint64_t lba, uint32_t lba_count)
+int readObj_sync_dev(unsigned int dev_id, void* dest, size_t siz, uint64_t lba, uint32_t lba_count)
 {
     if (!cfg_storage_enabled) return -ENODEV;
+	if (unlikely(!storage_dev_valid(dev_id))) return -ENODEV;
 	
-	size_t req_size = lba_count * block_size;
+	uint32_t dev_block_size = storage_dev_block_size(dev_id);
+	size_t req_size = lba_count * dev_block_size;
 	bool use_thread_cache = req_size <= REQUEST_BUF_SZ;
 
 	int rc = storage_quota_admit(STORAGE_QUOTA_READ, lba_count);
 	if (unlikely(rc != 0)) return rc;
 
 	struct kthread* k = getk();
-	struct storage_q* q = &k->storage_q;
+	struct storage_q* q = storage_q_for_dev(k, dev_id);
 
     void *spdk_payload;
 	if (likely(use_thread_cache)) 
@@ -1014,7 +1280,7 @@ int readObj_sync(void* dest, size_t siz, uint64_t lba, uint32_t lba_count)
     struct syncio_ctx ctx = { .done = false, .status = 0 };
 
 	spin_lock(&q->lock);
-	rc = spdk_nvme_ns_cmd_read(spdk_namespace, q->spdk_qp_handle, spdk_payload, lba, lba_count, sync_read_cb, &ctx, 0);
+	rc = spdk_nvme_ns_cmd_read(storage_ns(dev_id), q->spdk_qp_handle, spdk_payload, lba, lba_count, sync_read_cb, &ctx, 0);
     if (unlikely(rc != 0)) 
     {
 		spin_unlock(&q->lock);
@@ -1041,6 +1307,11 @@ done_np:
 
 	preempt_enable();
 	return rc;
+}
+
+int readObj_sync(void* dest, size_t siz, uint64_t lba, uint32_t lba_count)
+{
+	return readObj_sync_dev(0, dest, siz, lba, lba_count);
 }
 
 typedef struct BlockEntry
@@ -1094,18 +1365,20 @@ void vectorIO_complete(void *arg, const struct spdk_nvme_cpl *cpl)
 		thread_ready(ctx->th);
 }
 
-int read_blocks_from_disk(uint64_t lba_start, uint32_t lba_count, void* blockentries[])
+int read_blocks_from_disk_dev(unsigned int dev_id, uint64_t lba_start, uint32_t lba_count, void* blockentries[])
 {
 	// log_info("read_blocks_from_disk() START: gonna read %u blocks from LBA %lu to blockcache", lba_count, lba_start);
 
 	if (!cfg_storage_enabled) return -1;
+	if (unlikely(!storage_dev_valid(dev_id))) return -1;
 	if (unlikely(lba_count == 0)) return -1;
+	uint32_t dev_block_size = storage_dev_block_size(dev_id);
 
 	struct vectorIO_ctx ctx = {};
 	ctx.th = thread_self();
 	ctx.sgl.blockentries = blockentries;
 	ctx.sgl.num_blocks = lba_count;
-	ctx.sgl.block_size = block_size;
+	ctx.sgl.block_size = dev_block_size;
 	ctx.sgl.cur_index = 0;
 	ctx.status = -EIO;
 
@@ -1113,9 +1386,9 @@ int read_blocks_from_disk(uint64_t lba_start, uint32_t lba_count, void* blockent
 	if (unlikely(rc != 0)) return rc;
 
 	struct kthread   *k = getk();
-    struct storage_q *q = &k->storage_q;
+    struct storage_q *q = storage_q_for_dev(k, dev_id);
 	spin_lock(&q->lock);
-	rc = spdk_nvme_ns_cmd_readv(spdk_namespace, q->spdk_qp_handle, lba_start, lba_count, vectorIO_complete, &ctx, 0, block_reset_sgl, block_next_sge);
+	rc = spdk_nvme_ns_cmd_readv(storage_ns(dev_id), q->spdk_qp_handle, lba_start, lba_count, vectorIO_complete, &ctx, 0, block_reset_sgl, block_next_sge);
 	if (unlikely(rc != 0))
 	{
 		spin_unlock(&q->lock);
@@ -1133,16 +1406,23 @@ int read_blocks_from_disk(uint64_t lba_start, uint32_t lba_count, void* blockent
 	return status;
 }
 
-int write_blocks_to_disk(uint64_t lba_start, uint32_t lba_count, void* blockentries[])
+int read_blocks_from_disk(uint64_t lba_start, uint32_t lba_count, void* blockentries[])
+{
+	return read_blocks_from_disk_dev(0, lba_start, lba_count, blockentries);
+}
+
+int write_blocks_to_disk_dev(unsigned int dev_id, uint64_t lba_start, uint32_t lba_count, void* blockentries[])
 {
     if (!cfg_storage_enabled) return -1;
+	if (unlikely(!storage_dev_valid(dev_id))) return -1;
     if (unlikely(lba_count == 0)) return -1;
+	uint32_t dev_block_size = storage_dev_block_size(dev_id);
 
     struct vectorIO_ctx ctx = {};
     ctx.th = thread_self();
     ctx.sgl.blockentries = blockentries;
     ctx.sgl.num_blocks = lba_count;
-    ctx.sgl.block_size = block_size;
+    ctx.sgl.block_size = dev_block_size;
 	ctx.sgl.cur_index = 0;
 	ctx.status = -EIO;
 
@@ -1150,10 +1430,10 @@ int write_blocks_to_disk(uint64_t lba_start, uint32_t lba_count, void* blockentr
 	if (unlikely(rc != 0)) return rc;
 
     struct kthread *k = getk();
-    struct storage_q *q = &k->storage_q;
+    struct storage_q *q = storage_q_for_dev(k, dev_id);
     spin_lock(&q->lock);
 
-    rc = spdk_nvme_ns_cmd_writev(spdk_namespace, q->spdk_qp_handle, lba_start, lba_count, vectorIO_complete, &ctx, 0, block_reset_sgl, block_next_sge);
+    rc = spdk_nvme_ns_cmd_writev(storage_ns(dev_id), q->spdk_qp_handle, lba_start, lba_count, vectorIO_complete, &ctx, 0, block_reset_sgl, block_next_sge);
     if (unlikely(rc != 0)) 
     {
         spin_unlock(&q->lock);
@@ -1171,8 +1451,38 @@ int write_blocks_to_disk(uint64_t lba_start, uint32_t lba_count, void* blockentr
     return status;
 }
 
+int write_blocks_to_disk(uint64_t lba_start, uint32_t lba_count, void* blockentries[])
+{
+	return write_blocks_to_disk_dev(0, lba_start, lba_count, blockentries);
+}
+
 #else
 int storage_write(const void *payload, uint64_t lba, uint32_t lba_count)
+{
+	return -ENODEV;
+}
+
+int storage_write_dev(unsigned int dev_id, const void *payload, uint64_t lba, uint32_t lba_count)
+{
+	return -ENODEV;
+}
+
+int storage_write_obj(const void* obj, size_t siz, uint64_t lba_start, off_t oft)
+{
+	return -ENODEV;
+}
+
+int storage_write_obj_dev(unsigned int dev_id, const void* obj, size_t siz, uint64_t lba_start, off_t oft)
+{
+	return -ENODEV;
+}
+
+int storage_write_obj_no_rmw(const void* obj, size_t siz, uint64_t lba_start, off_t oft)
+{
+	return -ENODEV;
+}
+
+int storage_write_obj_no_rmw_dev(unsigned int dev_id, const void* obj, size_t siz, uint64_t lba_start, off_t oft)
 {
 	return -ENODEV;
 }
@@ -1182,7 +1492,72 @@ int storage_read(void *dest, uint64_t lba, uint32_t lba_count)
 	return -ENODEV;
 }
 
+int storage_read_dev(unsigned int dev_id, void *dest, uint64_t lba, uint32_t lba_count)
+{
+	return -ENODEV;
+}
+
+int storage_read_obj(void* obj, size_t siz, uint64_t lba_start, off_t oft)
+{
+	return -ENODEV;
+}
+
+int storage_read_obj_dev(unsigned int dev_id, void* obj, size_t siz, uint64_t lba_start, off_t oft)
+{
+	return -ENODEV;
+}
+
+int storage_prepare_user_dma(void* buf, size_t len)
+{
+	return -ENODEV;
+}
+
 int storage_read_aligned(void *dest, uint64_t lba, uint32_t lba_count)
+{
+	return -ENODEV;
+}
+
+int storage_read_aligned_dev(unsigned int dev_id, void *dest, uint64_t lba, uint32_t lba_count)
+{
+	return -ENODEV;
+}
+
+int storage_write_user_dma(const void *src, uint64_t lba, uint32_t lba_count)
+{
+	return -ENODEV;
+}
+
+int storage_write_user_dma_dev(unsigned int dev_id, const void *src, uint64_t lba, uint32_t lba_count)
+{
+	return -ENODEV;
+}
+
+int storage_async_read(struct storage_async_req *req)
+{
+	return -ENODEV;
+}
+
+int storage_async_write(struct storage_async_req *req)
+{
+	return -ENODEV;
+}
+
+int storage_async_read_dev(unsigned int dev_id, struct storage_async_req *req)
+{
+	return -ENODEV;
+}
+
+int storage_async_write_dev(unsigned int dev_id, struct storage_async_req *req)
+{
+	return -ENODEV;
+}
+
+int storage_async_poll(uint32_t max_completions)
+{
+	return -ENODEV;
+}
+
+int storage_async_poll_dev(unsigned int dev_id, uint32_t max_completions)
 {
 	return -ENODEV;
 }
@@ -1190,6 +1565,71 @@ int storage_read_aligned(void *dest, uint64_t lba, uint32_t lba_count)
 int storage_read_aligned_batch(struct storage_batch_read *reqs, unsigned int nr)
 {
 	return -ENODEV;
+}
+
+int storage_read_aligned_batch_dev(unsigned int dev_id, struct storage_batch_read *reqs, unsigned int nr)
+{
+	return -ENODEV;
+}
+
+bool DMA_read_block(void* buf, uint64_t lba)
+{
+	return false;
+}
+
+bool DMA_write_block(const void* buf, uint64_t lba)
+{
+	return false;
+}
+
+bool DMA_read_block_dev(unsigned int dev_id, void* buf, uint64_t lba)
+{
+	return false;
+}
+
+bool DMA_write_block_dev(unsigned int dev_id, const void* buf, uint64_t lba)
+{
+	return false;
+}
+
+int read_blocks_from_disk(uint64_t lba_start, uint32_t lba_count, void* blockentries[])
+{
+	return -ENODEV;
+}
+
+int write_blocks_to_disk(uint64_t lba_start, uint32_t lba_count, void* blockentries[])
+{
+	return -ENODEV;
+}
+
+int read_blocks_from_disk_dev(unsigned int dev_id, uint64_t lba_start, uint32_t lba_count, void* blockentries[])
+{
+	return -ENODEV;
+}
+
+int write_blocks_to_disk_dev(unsigned int dev_id, uint64_t lba_start, uint32_t lba_count, void* blockentries[])
+{
+	return -ENODEV;
+}
+
+int readObj_sync(void* dest, size_t siz, uint64_t lba, uint32_t lba_count)
+{
+	return -ENODEV;
+}
+
+int readObj_sync_dev(unsigned int dev_id, void* dest, size_t siz, uint64_t lba, uint32_t lba_count)
+{
+	return -ENODEV;
+}
+
+unsigned int storage_dev_count(void)
+{
+	return 0;
+}
+
+uint64_t storage_dev_num_blocks(unsigned int dev_id)
+{
+	return 0;
 }
 
 int storage_init(void)

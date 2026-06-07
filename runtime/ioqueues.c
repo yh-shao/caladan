@@ -3,6 +3,7 @@
  */
 
 #include <fcntl.h>
+#include <linux/memfd.h>
 #include <pthread.h>
 #include <string.h>
 #include <sys/ipc.h>
@@ -121,8 +122,8 @@ static size_t estimate_shm_space(void)
 #ifdef DIRECT_STORAGE
 	// SPDK completion queue memory
 	if (cfg_storage_enabled) {
-		/* sizeof(spdk_nvme_cpl) * default queue len * threads */
-		ret += 16 * 4096 * maxks;
+		/* sizeof(spdk_nvme_cpl) * default queue len * threads * storage devices */
+		ret += 16 * 4096 * maxks * STORAGE_MAX_DEVS;
 	}
 #endif
 	return ret;
@@ -236,8 +237,13 @@ int ioqueues_init(void)
 	int i, flags = 0;
 	struct thread_spec *ts;
 
-	if (shm_page_size() > PGSIZE_4KB)
+	if (shm_page_size() > PGSIZE_4KB) {
 		flags |= MFD_HUGETLB;
+#ifdef MFD_HUGE_2MB
+		if (shm_page_size() == PGSIZE_2MB)
+			flags |= MFD_HUGE_2MB;
+#endif
+	}
 
 #ifdef MFD_EXEC
 	flags |= MFD_EXEC;

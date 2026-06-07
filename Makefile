@@ -39,7 +39,10 @@ test_targets = $(basename $(test_src))
 PCM_DEPS = $(ROOT_PATH)/deps/pcm/build/src/libpcm.a
 PCM_LIBS = -lm -lstdc++
 
+ISAL_PC_DIR=$(ROOT_PATH)/spdk/isa-l/.libs/pkgconfig
+
 # dpdk libs
+PKG_CONFIG_PATH := $(ISAL_PC_DIR):$(PKG_CONFIG_PATH)
 DPDK_LIBS=$(shell PKG_CONFIG_PATH=$(PKG_CONFIG_PATH) pkg-config --libs --static libdpdk)
 
 
@@ -60,9 +63,23 @@ libnet.a: $(net_obj)
 libruntime.a: $(runtime_obj)
 	$(AR) rcs $@ $^
 
-iokerneld: $(iokernel_obj) libbase.a libnet.a base/base.ld $(PCM_DEPS)
+iokerneld: $(iokernel_obj) libbase.a libnet.a base/base.ld $(PCM_DEPS) $(ISAL_PC_DIR)/libisal.pc
 	$(LD) $(LDFLAGS) -o $@ $(iokernel_obj) libbase.a libnet.a $(DPDK_LIBS) \
-	$(PCM_DEPS) $(PCM_LIBS) -lpthread -lnuma -ldl
+	$(PCM_DEPS) $(PCM_LIBS) $(MLX5_LIBS) -lpthread -lnuma -ldl
+
+$(ISAL_PC_DIR)/libisal.pc:
+	mkdir -p $(ISAL_PC_DIR)
+	printf '%s\n' \
+		'prefix=$(abspath $(ROOT_PATH)/spdk/isa-l)' \
+		'libdir=$${prefix}/.libs' \
+		'includedir=$${prefix}/include' \
+		'' \
+		'Name: libisal' \
+		'Description: Intel ISA-L static library bundled with SPDK' \
+		'Version: 2.31.1' \
+		'Libs: -L$${libdir} -lisal' \
+		'Cflags: -I$${includedir}' \
+		> $@
 
 $(test_targets): $(test_obj) libbase.a libruntime.a libnet.a base/base.ld
 	$(LD) $(FLAGS) $(LDFLAGS) -o $@ $@.o $(RUNTIME_LIBS)

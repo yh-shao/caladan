@@ -151,25 +151,29 @@ static void check_spdk_and_preempt(void)
         for (j = 0; j < p->active_thread_count; j++)   // 遍历该进程的所有活跃 kthread
 		{
             th = p->active_threads[j];
-            cons_idx = ACCESS_ONCE(*th->storage_hwq.consumer_idx);  // 读取 Runtime 更新的 Consumer Index
+            for (unsigned int dev_id = 0; dev_id < th->storage_hwq_count; dev_id++) {
+                struct hwq *hwq = &th->storage_hwqs[dev_id];
+                if (!hwq->enabled) continue;
+                cons_idx = ACCESS_ONCE(*hwq->consumer_idx);  // 读取 Runtime 更新的 Consumer Index
 
-            if (hwq_busy(&th->storage_hwq, cons_idx))   // 检查硬件队列是否有新完成
-			{
-                if (cons_idx != th->last_storage_cons_idx || !th->storage_was_busy)   // 如果 consumer index 变了：说明硬件写入了新的完成 entry 或者 Runtime 处理了一部分但还有剩余；如果之前不忙，现在忙了：说明是从空闲状态变成了有 IO 状态（上升沿）。
-				{
-					// log_info("[DEBUG] ready to send UIPI to core %d for SPDK IO", th->core);
-                    // ksched_enqueue_intr(th->core, KSCHED_INTR_YIELD);
-					if (sched_yield_on_core(th->core) == 0) sent_intr = true;
-                    // __builtin_ia32_senduipi(th->core);
-					// safe_senduipi(th->core);
-                    th->last_storage_cons_idx = cons_idx;  // 更新状态，防止对同一批 IO 重复发送
+                if (hwq_busy(hwq, cons_idx))   // 检查硬件队列是否有新完成
+			    {
+                    if (cons_idx != th->last_storage_cons_idxs[dev_id] || !th->storage_was_busy_devs[dev_id])   // 如果 consumer index 变了：说明硬件写入了新的完成 entry 或者 Runtime 处理了一部分但还有剩余；如果之前不忙，现在忙了：说明是从空闲状态变成了有 IO 状态（上升沿）。
+				    {
+					    // log_info("[DEBUG] ready to send UIPI to core %d for SPDK IO", th->core);
+                        // ksched_enqueue_intr(th->core, KSCHED_INTR_YIELD);
+					    if (sched_yield_on_core(th->core) == 0) sent_intr = true;
+                        // __builtin_ia32_senduipi(th->core);
+					    // safe_senduipi(th->core);
+                        th->last_storage_cons_idxs[dev_id] = cons_idx;  // 更新状态，防止对同一批 IO 重复发送
+                    }
+                    th->storage_was_busy_devs[dev_id] = true;
+                } 
+			    else 
+			    {
+                    th->storage_was_busy_devs[dev_id] = false;
+                    th->last_storage_cons_idxs[dev_id] = cons_idx;   // 如果队列空了，同步一下 index，确保下次一来新 IO 就能触发
                 }
-                th->storage_was_busy = true;
-            } 
-			else 
-			{
-                th->storage_was_busy = false;
-                th->last_storage_cons_idx = cons_idx;   // 如果队列空了，同步一下 index，确保下次一来新 IO 就能触发
             }
         }
     }

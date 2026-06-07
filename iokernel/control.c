@@ -310,9 +310,32 @@ static struct proc *control_create_proc(int mem_fd, size_t len,
 		ret = control_init_hwq(&reg, &s->storage_hwq, &th->storage_hwq);
 		if (ret)
 			goto fail;
+		th->storage_hwq_count = 0;
+		for (unsigned int j = 0; j < CONTROL_STORAGE_MAX_DEVS; j++) {
+			th->storage_hwqs[j].enabled = false;
+			th->storage_hwqs[j].busy_since = UINT64_MAX;
+			th->last_storage_cons_idxs[j] = 0;
+			th->storage_was_busy_devs[j] = false;
+		}
+		if (s->storage_hwq_count > CONTROL_STORAGE_MAX_DEVS)
+			goto fail;
+		if (s->storage_hwq_count > 0) {
+			th->storage_hwq_count = s->storage_hwq_count;
+			for (unsigned int j = 0; j < s->storage_hwq_count; j++) {
+				ret = control_init_hwq(&reg, &s->storage_hwqs[j],
+						       &th->storage_hwqs[j]);
+				if (ret)
+					goto fail;
+			}
+			th->storage_hwq = th->storage_hwqs[0];
+		} else if (th->storage_hwq.enabled) {
+			th->storage_hwq_count = 1;
+			th->storage_hwqs[0] = th->storage_hwq;
+		}
 
 		p->has_directpath |= th->directpath_hwq.enabled;
-		p->has_storage |= th->storage_hwq.enabled;
+		for (unsigned int j = 0; j < th->storage_hwq_count; j++)
+			p->has_storage |= th->storage_hwqs[j].enabled;
 	}
 
 	if (cfg.azure_arp_mode && !p->has_directpath) {

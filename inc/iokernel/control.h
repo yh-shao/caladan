@@ -20,7 +20,8 @@
  * struct control_hdr, please increment the version number!
  */
 
-#define CONTROL_HDR_VERSION 17  // runtime_info 中的 QuotaInfo 布局已变更
+#define CONTROL_HDR_VERSION 18  // thread_spec storage_hwqs[] now publishes all storage devices
+#define CONTROL_STORAGE_MAX_DEVS 8
 
 /* The abstract namespace path for the control socket. */
 #define CONTROL_SOCK_PATH	"/run/iokernel.sock"
@@ -44,7 +45,7 @@ struct q_ptrs {
 	uint64_t		cede_gen;
 	uint64_t		yield_rcu_gen;
 	uint64_t		park_gen;
-	uint64_t		pad3[4];
+	uint32_t		storage_tails[CONTROL_STORAGE_MAX_DEVS];
 };
 
 BUILD_ASSERT(sizeof(struct q_ptrs) == 2 * CACHE_LINE_SIZE);
@@ -92,6 +93,9 @@ struct thread_spec {
 
 	struct hardware_queue_spec	direct_rxq;
 	struct hardware_queue_spec	storage_hwq;
+	uint32_t			storage_hwq_count;
+	uint32_t			pad0;
+	struct hardware_queue_spec	storage_hwqs[CONTROL_STORAGE_MAX_DEVS];
 };
 
 enum {

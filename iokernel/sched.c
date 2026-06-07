@@ -556,10 +556,12 @@ sched_measure_kthread_delay(struct proc *p, struct thread *th, uint64_t *thread_
 
 	if (p->has_storage) {
 		/* STORAGE: measure delay and update signals */
-		tmp = 0;
-		sched_measure_hardware_delay(th, &th->storage_hwq, true, has_work,
-			                         standing_queue, &tmp);
-		*thread_delay += tmp;
+		for (unsigned int i = 0; i < th->storage_hwq_count; i++) {
+			tmp = 0;
+			sched_measure_hardware_delay(th, &th->storage_hwqs[i], true,
+						     has_work, standing_queue, &tmp);
+			*thread_delay += tmp;
+		}
 	}
 }
 

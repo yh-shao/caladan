@@ -12,6 +12,7 @@
 #include <base/log.h>
 #include <base/cpu.h>
 #include <base/mem.h>
+#include <runtime/storage.h>
 
 #include "defs.h"
 
@@ -19,6 +20,7 @@ static size_t arp_static_sz;
 size_t arp_static_count;
 struct cfg_arp_static_entry *static_entries;
 int preferred_socket;
+char cfg_storage_pci_addrs[STORAGE_PCI_ADDRS_MAX] = "";
 
 /*
  * Configuration Options
@@ -403,6 +405,28 @@ static int parse_enable_storage(const char *name, const char *val)
 #endif
 }
 
+static int parse_storage_pci_addrs(const char *name, const char *val)
+{
+#ifdef DIRECT_STORAGE
+	if (!val || val[0] == '\0') {
+		log_err("%s must not be empty", name);
+		return -EINVAL;
+	}
+	if (strlen(val) >= sizeof(cfg_storage_pci_addrs)) {
+		log_err("%s is too long", name);
+		return -EINVAL;
+	}
+
+	strncpy(cfg_storage_pci_addrs, val, sizeof(cfg_storage_pci_addrs));
+	cfg_storage_pci_addrs[sizeof(cfg_storage_pci_addrs) - 1] = '\0';
+	return 0;
+#else
+	log_err("cfg: cannot configure storage PCI devices, "
+		"please recompile with storage support");
+	return -EINVAL;
+#endif
+}
+
 static int parse_enable_directpath(const char *name, const char *val)
 {
 #ifdef DIRECTPATH
@@ -455,6 +479,7 @@ static const struct cfg_handler cfg_handlers[] = {
 	{ "storage_quota_refill_us", parse_storage_quota_u64, false },
 	{ "storage_quota_iops", parse_storage_quota_u64, false },
 	{ "storage_quota_bytes", parse_storage_quota_u64, false },
+	{ "storage_pci_addrs", parse_storage_pci_addrs, false },
 	{ "static_arp", parse_static_arp_entry, false },
 	{ "log_level", parse_log_level, false },
 	{ "disable_watchdog", parse_watchdog_flag, false },
@@ -598,6 +623,13 @@ int cfg_load(const char *path)
 		 cfg_transparent_hugepages_enabled ? "enabled" : "disabled");
 	bool storage_quota_borrow_effective = cfg_storage_quota_mode != STORAGE_QUOTA_MODE_HARD_CAP && cfg_storage_quota_borrow_global_enabled;
 	log_info("cfg: storage quota %s (mode=%s, borrow_global=%s, refill_us=%lu, iops=%lu, bytes=%lu)", cfg_storage_quota_enabled ? "enabled" : "disabled", cfg_storage_quota_mode == STORAGE_QUOTA_MODE_HARD_CAP ? "hard_cap" : "elastic", storage_quota_borrow_effective ? "enabled" : "disabled", cfg_storage_quota_refill_us, cfg_storage_quota_iops, cfg_storage_quota_bytes);
+#ifdef DIRECT_STORAGE
+	if (cfg_storage_enabled) {
+		const char *storage_pci_addrs = cfg_storage_pci_addrs[0] ?
+			cfg_storage_pci_addrs : "<auto>";
+		log_info("cfg: storage PCI addrs %s", storage_pci_addrs);
+	}
+#endif
 
 out:
 	fclose(f);
