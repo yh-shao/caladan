@@ -11,8 +11,19 @@
 #define REFILL_TIME       0.1                     // 时间窗口：0.1s
 #define TO_US             1000000ULL              // 秒转微秒
 
-#define HARDWARE_IOPS     1721252                 // 测得 IOPS
-#define HARDWARE_BW       7037 * 1024 * 1024ULL   // 测得 带宽 (Byte/s)
+/*
+ * Measured single Samsung PM9A3 limits used by ShaoFS quota experiments.
+ * The current quota model has one shared read/write IOPS bucket and one
+ * shared read/write byte bucket, so HARDWARE_* uses the conservative write
+ * side until a read/write-aware policy is implemented.
+ */
+#define SHAOFS_PM9A3_READ_IOPS   584000ULL
+#define SHAOFS_PM9A3_WRITE_IOPS  368000ULL
+#define SHAOFS_PM9A3_READ_BW     (2279ULL * 1024ULL * 1024ULL)
+#define SHAOFS_PM9A3_WRITE_BW    (1437ULL * 1024ULL * 1024ULL)
+
+#define HARDWARE_IOPS            SHAOFS_PM9A3_WRITE_IOPS
+#define HARDWARE_BW              SHAOFS_PM9A3_WRITE_BW
 
 // #define DEFAULT_IOPS      100                     // 初始时给每个 task 分配的 IOPS    quota
 // #define DEFAULT_BW        1024 * 1024             // 初始时给每个 task 分配的 IO size quota
