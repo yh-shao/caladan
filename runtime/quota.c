@@ -10,6 +10,15 @@ bool cfg_storage_quota_borrow_global_enabled = true;
 uint64_t cfg_storage_quota_refill_us = QUOTA_DEFAULT_REFILL_US;
 uint64_t cfg_storage_quota_iops = HARDWARE_IOPS;
 uint64_t cfg_storage_quota_bytes = HARDWARE_BW;
+bool cfg_storage_quota_iops_explicit;
+bool cfg_storage_quota_bytes_explicit;
+bool cfg_storage_app_quota_enabled;
+uint64_t cfg_storage_app_quota_mode = STORAGE_QUOTA_MODE_ELASTIC;
+uint64_t cfg_storage_app_quota_refill_us = QUOTA_DEFAULT_REFILL_US;
+uint64_t cfg_storage_app_quota_iops = HARDWARE_IOPS;
+uint64_t cfg_storage_app_quota_bytes = HARDWARE_BW;
+bool cfg_storage_app_quota_iops_explicit;
+bool cfg_storage_app_quota_bytes_explicit;
 
 #define QUOTA_BORROW_MIN_IOPS  1024
 #define QUOTA_BORROW_MIN_BYTES (4ULL * 1024 * 1024)
@@ -44,6 +53,23 @@ static inline int64_t quota_rate_to_epoch(uint64_t rate)
     if (quota == 0) quota = 1;
     if (quota > (uint64_t)INT64_MAX) return INT64_MAX;
     return (int64_t)quota;
+}
+
+static inline uint64_t quota_mul_rate(uint64_t rate, unsigned int factor)
+{
+    if (factor == 0) factor = 1;
+    if (rate > UINT64_MAX / factor) return UINT64_MAX;
+    return rate * factor;
+}
+
+static inline int64_t quota_default_iops_epoch(void)
+{
+    return quota_rate_to_epoch(HARDWARE_IOPS);
+}
+
+static inline int64_t quota_default_bytes_epoch(void)
+{
+    return quota_rate_to_epoch(HARDWARE_BW);
 }
 
 static inline bool quota_runtime_ready(void)
@@ -101,6 +127,8 @@ void storage_quota_init_runtime(void)
     int64_t bytes_quota = quota_rate_to_epoch(cfg_storage_quota_bytes);
     q->iops_cap = iops_quota;
     q->bytes_cap = bytes_quota;
+    q->hardware_iops_cap = quota_default_iops_epoch();
+    q->hardware_bytes_cap = quota_default_bytes_epoch();
 
     __atomic_store_n(&q->iops.bucket, iops_quota, __ATOMIC_RELEASE);
     __atomic_store_n(&q->bytes.bucket, bytes_quota, __ATOMIC_RELEASE);
@@ -109,6 +137,96 @@ void storage_quota_init_runtime(void)
     __atomic_store_n(&q->iops.epoch, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&q->bytes.epoch, 1, __ATOMIC_RELEASE);
     atomic64_write(&q->wake_epoch, 1);
+}
+
+void storage_quota_update_storage_capacity(unsigned int dev_count)
+{
+    if (dev_count == 0) dev_count = 1;
+
+    uint64_t default_iops_rate = quota_mul_rate(HARDWARE_IOPS, dev_count);
+    uint64_t default_bytes_rate = quota_mul_rate(HARDWARE_BW, dev_count);
+    int64_t hardware_iops_cap = quota_rate_to_epoch(default_iops_rate);
+    int64_t hardware_bytes_cap = quota_rate_to_epoch(default_bytes_rate);
+
+    if (!cfg_storage_app_quota_iops_explicit)
+        cfg_storage_app_quota_iops = default_iops_rate;
+    if (!cfg_storage_app_quota_bytes_explicit)
+        cfg_storage_app_quota_bytes = default_bytes_rate;
+
+    if (!runtime_info || !cfg_storage_quota_enabled)
+    {
+        log_info("storage capacity: devs=%u hardware_iops=%lu hardware_bytes=%lu app_quota_iops=%lu%s app_quota_bytes=%lu%s",
+                 dev_count, default_iops_rate, default_bytes_rate,
+                 cfg_storage_app_quota_iops, cfg_storage_app_quota_iops_explicit ? " explicit" : " default",
+                 cfg_storage_app_quota_bytes, cfg_storage_app_quota_bytes_explicit ? " explicit" : " default");
+        return;
+    }
+
+    if (!cfg_storage_quota_iops_explicit)
+        cfg_storage_quota_iops = default_iops_rate;
+    if (!cfg_storage_quota_bytes_explicit)
+        cfg_storage_quota_bytes = default_bytes_rate;
+
+    int64_t iops_quota = quota_rate_to_epoch(cfg_storage_quota_iops);
+    int64_t bytes_quota = quota_rate_to_epoch(cfg_storage_quota_bytes);
+
+    QuotaInfo *q = &runtime_info->Q;
+    spin_lock(&q->lock);
+    q->hardware_iops_cap = hardware_iops_cap;
+    q->hardware_bytes_cap = hardware_bytes_cap;
+    q->iops_cap = iops_quota;
+    q->bytes_cap = bytes_quota;
+
+    __atomic_store_n(&q->iops.bucket, iops_quota, __ATOMIC_RELEASE);
+    __atomic_store_n(&q->bytes.bucket, bytes_quota, __ATOMIC_RELEASE);
+    __atomic_store_n(&q->iops.quota, iops_quota, __ATOMIC_RELEASE);
+    __atomic_store_n(&q->bytes.quota, bytes_quota, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&q->iops.epoch, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&q->bytes.epoch, 1, __ATOMIC_RELEASE);
+    atomic64_fetch_and_add(&q->wake_epoch, 1);
+    spin_unlock(&q->lock);
+
+    log_info("storage quota capacity: devs=%u hardware_iops=%lu hardware_bytes=%lu configured_iops=%lu%s configured_bytes=%lu%s app_quota_iops=%lu%s app_quota_bytes=%lu%s",
+             dev_count, default_iops_rate, default_bytes_rate,
+             cfg_storage_quota_iops, cfg_storage_quota_iops_explicit ? " explicit" : " default",
+             cfg_storage_quota_bytes, cfg_storage_quota_bytes_explicit ? " explicit" : " default",
+             cfg_storage_app_quota_iops, cfg_storage_app_quota_iops_explicit ? " explicit" : " default",
+             cfg_storage_app_quota_bytes, cfg_storage_app_quota_bytes_explicit ? " explicit" : " default");
+}
+
+bool storage_app_quota_enabled(void)
+{
+    return cfg_storage_app_quota_enabled;
+}
+
+uint64_t storage_app_quota_mode(void)
+{
+    return cfg_storage_app_quota_mode;
+}
+
+uint64_t storage_app_quota_refill_us(void)
+{
+    return cfg_storage_app_quota_refill_us;
+}
+
+uint64_t storage_app_quota_iops(void)
+{
+    return cfg_storage_app_quota_iops;
+}
+
+uint64_t storage_app_quota_bytes(void)
+{
+    return cfg_storage_app_quota_bytes;
+}
+
+bool storage_app_quota_iops_explicit(void)
+{
+    return cfg_storage_app_quota_iops_explicit;
+}
+
+bool storage_app_quota_bytes_explicit(void)
+{
+    return cfg_storage_app_quota_bytes_explicit;
 }
 
 void storage_quota_account(uint32_t iops, uint64_t bytes)

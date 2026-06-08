@@ -5,6 +5,19 @@
 
 static GlobalQuotaPool* global_pool;
 
+static inline double quota_runtime_hardware_cap(QuotaInfo* Quota, int type)
+{
+    int64_t cap = type == 0 ? Quota->hardware_iops_cap : Quota->hardware_bytes_cap;
+    if (cap < 1)
+        cap = (int64_t)((type == 0 ? HARDWARE_IOPS : HARDWARE_BW) * REFILL_TIME);
+    return (double)cap;
+}
+
+static inline double quota_runtime_allocable_cap(QuotaInfo* Quota, int type)
+{
+    return quota_runtime_hardware_cap(Quota, type) * (1.0 - GLOBALPOOL_RATIO);
+}
+
 void initGlobalQuotaPool(GlobalQuotaPool* gp)
 {
     spin_lock_init(&gp->l);
@@ -32,10 +45,9 @@ static double my_gamma(double R)   // 计算动态扩缩容系数 Gamma
     return 0.0;       // 稳定区
 }
 
-double calc_target(int type, QuotaInfo* Quota)  // 计算 task 在下一周期的理想配额，type 为 0 表示 IOPS, 1 表示 Byte
+double calc_target(int type, QuotaInfo* Quota, double MaxAvailable)  // 计算 task 在下一周期的理想配额，type 为 0 表示 IOPS, 1 表示 Byte
 {
     QuotaDim* q         = (type == 0) ? &Quota->iops         : &Quota->bytes;
-    double MaxAvailable = (type == 0) ? TOTAL_IOPS_ALLOCABLE : TOTAL_BW_ALLOCABLE;
     int64_t demand;
 
     if (q->init == 0) 
@@ -88,6 +100,10 @@ void refillQuota(void)
     // log_info("Refilling Quotas...");
     double total_D_op = 0, D_H_op = 0, D_L_op = 0;
     double total_D_bw = 0, D_H_bw = 0, D_L_bw = 0;
+    double total_iops_allocable = 0;
+    double total_bytes_allocable = 0;
+    double total_iops_hardware = 0;
+    double total_bytes_hardware = 0;
 
     struct proc *p;
     for (int i = 0; i < dp.nr_clients; i++)   // 遍历所有 task
@@ -98,7 +114,15 @@ void refillQuota(void)
 
         QuotaInfo* Quota = &p->runtime_info->Q;
         if (atomic64_read(&Quota->enabled) == 0) continue;
-        double res1 = calc_target(0, Quota), res2 = calc_target(1, Quota);
+        double allocable_op = quota_runtime_allocable_cap(Quota, 0);
+        double allocable_bw = quota_runtime_allocable_cap(Quota, 1);
+        total_iops_allocable += allocable_op;
+        total_bytes_allocable += allocable_bw;
+        total_iops_hardware += quota_runtime_hardware_cap(Quota, 0);
+        total_bytes_hardware += quota_runtime_hardware_cap(Quota, 1);
+
+        double res1 = calc_target(0, Quota, allocable_op);
+        double res2 = calc_target(1, Quota, allocable_bw);
         if (p->sched_cfg.priority == SCHED_PRIO_LC)
         {
             D_H_op += res1;
@@ -110,23 +134,27 @@ void refillQuota(void)
             D_L_bw += res2;
         }                    
     }
+    if (total_iops_allocable < 1) total_iops_allocable = TOTAL_IOPS_ALLOCABLE;
+    if (total_bytes_allocable < 1) total_bytes_allocable = TOTAL_BW_ALLOCABLE;
+    if (total_iops_hardware < 1) total_iops_hardware = HARDWARE_IOPS * REFILL_TIME;
+    if (total_bytes_hardware < 1) total_bytes_hardware = HARDWARE_BW * REFILL_TIME;
 
     total_D_op = D_H_op + D_L_op;
-    double L_op = total_D_op / TOTAL_IOPS_ALLOCABLE;
+    double L_op = total_D_op / total_iops_allocable;
     double Q_H_op = 0, Q_L_op = 0;
     if (L_op > 1.0) 
     {
-        Q_H_op = MIN(D_H_op, TOTAL_IOPS_ALLOCABLE - MIN(D_L_op, TOTAL_IOPS_ALLOCABLE * THETA));
-        Q_L_op = MIN(D_L_op, TOTAL_IOPS_ALLOCABLE - Q_H_op);
+        Q_H_op = MIN(D_H_op, total_iops_allocable - MIN(D_L_op, total_iops_allocable * THETA));
+        Q_L_op = MIN(D_L_op, total_iops_allocable - Q_H_op);
     }
     
     total_D_bw = D_H_bw + D_L_bw;
-    double L_bw = total_D_bw / TOTAL_BW_ALLOCABLE;
+    double L_bw = total_D_bw / total_bytes_allocable;
     double Q_H_bw = 0, Q_L_bw = 0;
     if (L_bw > 1.0) 
     {
-        Q_H_bw = MIN(D_H_bw, TOTAL_BW_ALLOCABLE - MIN(D_L_bw, TOTAL_BW_ALLOCABLE * THETA));
-        Q_L_bw = MIN(D_L_bw, TOTAL_BW_ALLOCABLE - Q_H_bw);
+        Q_H_bw = MIN(D_H_bw, total_bytes_allocable - MIN(D_L_bw, total_bytes_allocable * THETA));
+        Q_L_bw = MIN(D_L_bw, total_bytes_allocable - Q_H_bw);
     }
 
     double final_sum_op = 0, final_sum_bw = 0;
@@ -166,7 +194,7 @@ void refillQuota(void)
         atomic64_fetch_and_add(&Quota->wake_epoch, 1);
     }
 
-    double g_ops_val = HARDWARE_IOPS * REFILL_TIME - final_sum_op, g_bw_val = HARDWARE_BW * REFILL_TIME - final_sum_bw;
+    double g_ops_val = total_iops_hardware - final_sum_op, g_bw_val = total_bytes_hardware - final_sum_bw;
     if (g_ops_val < 0) g_ops_val = 0;
     if (g_bw_val < 0) g_bw_val = 0;
 

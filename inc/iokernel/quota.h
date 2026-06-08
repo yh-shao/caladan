@@ -72,6 +72,8 @@ typedef struct {
     QuotaDim    bytes;
     int64_t     iops_cap;  // hard-cap 模式下每个 refill epoch 的 IOPS 上限
     int64_t     bytes_cap; // hard-cap 模式下每个 refill epoch 的 bytes 上限
+    int64_t     hardware_iops_cap;  // 当前 runtime attach 的存储设备对应的每 epoch 硬件 command-rate budget
+    int64_t     hardware_bytes_cap; // 当前 runtime attach 的存储设备对应的每 epoch 硬件 byte-rate budget
     atomic64_t   wake_epoch; // iokernel 通知 runtime 有新的 quota epoch，可重新检查 quota waiters
 } QuotaInfo;
 // static int iops_offset  = offsetof(QuotaInfo, iops);

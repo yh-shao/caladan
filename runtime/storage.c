@@ -1164,6 +1164,8 @@ int storage_init(void)
 		storage_attached_dev_count = requested_dev_count;
 	}
 
+	storage_quota_update_storage_capacity(storage_attached_dev_count);
+
 	buf = mem_map_anom(NULL, REQUEST_BUF_POOL_SZ, PGSIZE_2MB, 0);
 	if (buf == MAP_FAILED)
 		return -ENOMEM;

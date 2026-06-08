@@ -68,6 +68,13 @@ extern unsigned int storage_dev_count(void);
 extern uint32_t storage_dev_block_size(unsigned int dev_id);
 extern uint64_t storage_dev_num_blocks(unsigned int dev_id);
 extern const char *storage_dev_pci_addr(unsigned int dev_id);
+extern bool storage_app_quota_enabled(void);
+extern uint64_t storage_app_quota_mode(void);
+extern uint64_t storage_app_quota_refill_us(void);
+extern uint64_t storage_app_quota_iops(void);
+extern uint64_t storage_app_quota_bytes(void);
+extern bool storage_app_quota_iops_explicit(void);
+extern bool storage_app_quota_bytes_explicit(void);
 
 /*
  * storage_block_size - get the size of a block from the nvme device

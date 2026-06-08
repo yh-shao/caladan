@@ -20,7 +20,7 @@
  * struct control_hdr, please increment the version number!
  */
 
-#define CONTROL_HDR_VERSION 18  // thread_spec storage_hwqs[] now publishes all storage devices
+#define CONTROL_HDR_VERSION 19  // QuotaInfo now publishes runtime storage-capacity-derived hardware caps
 #define CONTROL_STORAGE_MAX_DEVS 8
 
 /* The abstract namespace path for the control socket. */
