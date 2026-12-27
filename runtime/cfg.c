@@ -227,26 +227,12 @@ static int parse_runtime_quantum_us(const char *name, const char *val)
 	return 0;
 }
 
-static int parse_storage_quota_enabled(const char *name, const char *val)
+static int parse_storage_app_quota_enabled(const char *name, const char *val)
 {
 	if (!strcmp(val, "true") || !strcmp(val, "1") || !strcmp(val, "on"))
-	{
-		if (!strcmp(name, "storage_quota_borrow_global"))
-			cfg_storage_quota_borrow_global_enabled = true;
-		else if (!strcmp(name, "storage_app_quota_enabled"))
-			cfg_storage_app_quota_enabled = true;
-		else
-			cfg_storage_quota_enabled = true;
-	}
+		cfg_storage_app_quota_enabled = true;
 	else if (!strcmp(val, "false") || !strcmp(val, "0") || !strcmp(val, "off"))
-	{
-		if (!strcmp(name, "storage_quota_borrow_global"))
-			cfg_storage_quota_borrow_global_enabled = false;
-		else if (!strcmp(name, "storage_app_quota_enabled"))
-			cfg_storage_app_quota_enabled = false;
-		else
-			cfg_storage_quota_enabled = false;
-	}
+		cfg_storage_app_quota_enabled = false;
 	else {
 		log_err("%s must be true or false", name);
 		return -EINVAL;
@@ -255,22 +241,12 @@ static int parse_storage_quota_enabled(const char *name, const char *val)
 	return 0;
 }
 
-static int parse_storage_quota_mode(const char *name, const char *val)
+static int parse_storage_app_quota_mode(const char *name, const char *val)
 {
 	if (!strcmp(val, "elastic") || !strcmp(val, "work_conserving") || !strcmp(val, "work-conserving"))
-	{
-		if (!strcmp(name, "storage_app_quota_mode"))
-			cfg_storage_app_quota_mode = STORAGE_QUOTA_MODE_ELASTIC;
-		else
-			cfg_storage_quota_mode = STORAGE_QUOTA_MODE_ELASTIC;
-	}
+		cfg_storage_app_quota_mode = STORAGE_APP_QUOTA_MODE_ELASTIC;
 	else if (!strcmp(val, "hard_cap") || !strcmp(val, "hard-cap") || !strcmp(val, "hardcap"))
-	{
-		if (!strcmp(name, "storage_app_quota_mode"))
-			cfg_storage_app_quota_mode = STORAGE_QUOTA_MODE_HARD_CAP;
-		else
-			cfg_storage_quota_mode = STORAGE_QUOTA_MODE_HARD_CAP;
-	}
+		cfg_storage_app_quota_mode = STORAGE_APP_QUOTA_MODE_HARD_CAP;
 	else 
 	{
 		log_err("%s must be elastic or hard_cap", name);
@@ -280,7 +256,7 @@ static int parse_storage_quota_mode(const char *name, const char *val)
 	return 0;
 }
 
-static int parse_storage_quota_u64(const char *name, const char *val)
+static int parse_storage_app_quota_u64(const char *name, const char *val)
 {
 	long tmp;
 	int ret;
@@ -293,26 +269,12 @@ static int parse_storage_quota_u64(const char *name, const char *val)
 		return -EINVAL;
 	}
 
-	if (!strcmp(name, "storage_quota_refill_us"))
-		cfg_storage_quota_refill_us = tmp;
-	else if (!strcmp(name, "storage_app_quota_refill_us"))
+	if (!strcmp(name, "storage_app_quota_refill_us"))
 		cfg_storage_app_quota_refill_us = tmp;
-	else if (!strcmp(name, "storage_quota_iops")) {
-		cfg_storage_quota_iops = tmp;
-		cfg_storage_quota_iops_explicit = true;
-	}
-	else if (!strcmp(name, "storage_quota_bytes")) {
-		cfg_storage_quota_bytes = tmp;
-		cfg_storage_quota_bytes_explicit = true;
-	}
-	else if (!strcmp(name, "storage_app_quota_iops")) {
+	else if (!strcmp(name, "storage_app_quota_iops"))
 		cfg_storage_app_quota_iops = tmp;
-		cfg_storage_app_quota_iops_explicit = true;
-	}
-	else if (!strcmp(name, "storage_app_quota_bytes")) {
+	else if (!strcmp(name, "storage_app_quota_bytes"))
 		cfg_storage_app_quota_bytes = tmp;
-		cfg_storage_app_quota_bytes_explicit = true;
-	}
 	else
 		return -EINVAL;
 
@@ -496,18 +458,11 @@ static const struct cfg_handler cfg_handlers[] = {
 	{ "runtime_ht_punish_us", parse_runtime_ht_punish_us, false },
 	{ "runtime_qdelay_us", parse_runtime_qdelay_us, false },
 	{ "runtime_quantum_us", parse_runtime_quantum_us, false },
-	{ "quota_enabled", parse_storage_quota_enabled, false },
-	{ "storage_quota_enabled", parse_storage_quota_enabled, false },
-	{ "storage_quota_mode", parse_storage_quota_mode, false },
-	{ "storage_quota_borrow_global", parse_storage_quota_enabled, false },
-	{ "storage_quota_refill_us", parse_storage_quota_u64, false },
-	{ "storage_quota_iops", parse_storage_quota_u64, false },
-	{ "storage_quota_bytes", parse_storage_quota_u64, false },
-	{ "storage_app_quota_enabled", parse_storage_quota_enabled, false },
-	{ "storage_app_quota_mode", parse_storage_quota_mode, false },
-	{ "storage_app_quota_refill_us", parse_storage_quota_u64, false },
-	{ "storage_app_quota_iops", parse_storage_quota_u64, false },
-	{ "storage_app_quota_bytes", parse_storage_quota_u64, false },
+	{ "storage_app_quota_enabled", parse_storage_app_quota_enabled, false },
+	{ "storage_app_quota_mode", parse_storage_app_quota_mode, false },
+	{ "storage_app_quota_refill_us", parse_storage_app_quota_u64, false },
+	{ "storage_app_quota_iops", parse_storage_app_quota_u64, false },
+	{ "storage_app_quota_bytes", parse_storage_app_quota_u64, false },
 	{ "storage_pci_addrs", parse_storage_pci_addrs, false },
 	{ "static_arp", parse_static_arp_entry, false },
 	{ "log_level", parse_log_level, false },
@@ -650,9 +605,10 @@ int cfg_load(const char *path)
 #endif
 		 cfg_directpath_enabled() ? "enabled" : "disabled",
 		 cfg_transparent_hugepages_enabled ? "enabled" : "disabled");
-	bool storage_quota_borrow_effective = cfg_storage_quota_mode != STORAGE_QUOTA_MODE_HARD_CAP && cfg_storage_quota_borrow_global_enabled;
-	log_info("cfg: storage quota %s (mode=%s, borrow_global=%s, refill_us=%lu, iops=%lu, bytes=%lu)", cfg_storage_quota_enabled ? "enabled" : "disabled", cfg_storage_quota_mode == STORAGE_QUOTA_MODE_HARD_CAP ? "hard_cap" : "elastic", storage_quota_borrow_effective ? "enabled" : "disabled", cfg_storage_quota_refill_us, cfg_storage_quota_iops, cfg_storage_quota_bytes);
-	log_info("cfg: storage app quota %s (mode=%s, refill_us=%lu, iops=%lu, bytes=%lu)", cfg_storage_app_quota_enabled ? "enabled" : "disabled", cfg_storage_app_quota_mode == STORAGE_QUOTA_MODE_HARD_CAP ? "hard_cap" : "elastic", cfg_storage_app_quota_refill_us, cfg_storage_app_quota_iops, cfg_storage_app_quota_bytes);
+	log_info("cfg: storage app quota %s (mode=%s, refill_us=%lu)",
+		 cfg_storage_app_quota_enabled ? "enabled" : "disabled",
+		 cfg_storage_app_quota_mode == STORAGE_APP_QUOTA_MODE_HARD_CAP ?
+		 "hard_cap" : "elastic", cfg_storage_app_quota_refill_us);
 #ifdef DIRECT_STORAGE
 	if (cfg_storage_enabled) {
 		const char *storage_pci_addrs = cfg_storage_pci_addrs[0] ?

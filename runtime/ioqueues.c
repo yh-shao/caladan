@@ -188,8 +188,8 @@ int ioqueues_init_early(void)
 	struct sockaddr_un addr;
 	void *shbuf;
 
-	shbuf = mem_map_shm(IOKERNEL_INFO_KEY, NULL, IOKERNEL_INFO_SIZE,
-	                           PGSIZE_4KB, false);                     // 从而让 runtime 可以修改 iok.iok_info 中的 GlobalQuotaPool
+	shbuf = mem_map_shm_rdonly(IOKERNEL_INFO_KEY, NULL, IOKERNEL_INFO_SIZE,
+	                           PGSIZE_4KB);
 	if (unlikely(shbuf == MAP_FAILED)) {
 		log_err("control_setup: failed to map iokernel info region");
 		log_err("Please make sure IOKernel is running");
@@ -279,7 +279,6 @@ int ioqueues_init(void)
 	runtime_info = iok_shm_alloc(sizeof(struct runtime_info),
 	                             0, &iok.hdr->runtime_info);
 	memset(runtime_info, 0, sizeof(*runtime_info));
-	storage_quota_init_runtime();
 
 	/* first allocate q_ptrs in a contiguous array */
 	for (i = 0; i < maxks; i++) {

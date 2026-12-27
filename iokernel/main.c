@@ -132,7 +132,7 @@ static inline void safe_senduipi(uint64_t index) {  // <--- 修改参数类型�
     }
 }
 
-static void check_spdk_and_preempt(void)
+static void poll_storage(void)
 {
     struct proc *p;
     struct thread *th;
@@ -145,6 +145,9 @@ static void check_spdk_and_preempt(void)
         p = dp.clients[i];
         if (!p->has_storage) continue;
 		if (unlikely(!p->runtime_info)) continue;
+		/* Quota refill also runs when completion preemption is disabled. */
+		if (atomic64_read(&p->runtime_info->uproc_quota.enabled))
+			quota_refill_if_due(&p->runtime_info->uproc_quota);
 		if (atomic64_read(&p->runtime_info->spdk_uipi) == 0) continue;
 
 
@@ -210,18 +213,12 @@ void dataplane_loop(void)
 
 		/* handle a burst of ingress packets */
 		work_done |= rx_burst();
-		check_spdk_and_preempt();
+		poll_storage();
 
 		work_done |= dma_dequeue();
 
 		/* adjust core assignments */
 		sched_poll();
-		static uint64_t last_refill_time = 0;
-		uint64_t now = microtime();
-		if (now - last_refill_time >= QUOTA_DEFAULT_REFILL_US) {
-			refillQuota();
-			last_refill_time = now;
-		}
 
 
 		/* drain overflow completion queues */

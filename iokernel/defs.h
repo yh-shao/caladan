@@ -393,6 +393,7 @@ struct dataplane {
 };
 
 extern struct dataplane dp;
+extern void quota_refill_if_due(struct uproc_quota_control *control);
 extern struct iokernel_info *iok_info;
 
 /*

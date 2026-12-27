@@ -20,7 +20,7 @@
  * struct control_hdr, please increment the version number!
  */
 
-#define CONTROL_HDR_VERSION 19  // QuotaInfo now publishes runtime storage-capacity-derived hardware caps
+#define CONTROL_HDR_VERSION 20
 #define CONTROL_STORAGE_MAX_DEVS 8
 
 /* The abstract namespace path for the control socket. */
@@ -61,7 +61,7 @@ struct runtime_info {
 	uint64_t directpath_strides_posted;
 	atomic64_t directpath_strides_consumed;
 	atomic64_t spdk_uipi;  // 是否让 IOKernel 检查 SPDK 完成情况
-	QuotaInfo Q;
+	struct uproc_quota_control uproc_quota;
 };
 
 enum {
@@ -150,7 +150,6 @@ struct iokernel_info {
 	bool			no_tx_offloads;
 	uint8_t			min_pkt_size;
 
-	GlobalQuotaPool global_pool;	
 };
 
 BUILD_ASSERT(sizeof(struct iokernel_info) <= IOKERNEL_INFO_SIZE);
